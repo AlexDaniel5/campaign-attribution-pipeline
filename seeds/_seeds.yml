@@ -1,0 +1,53 @@
+version: 2
+
+seeds:
+  - name: channel_mapping
+    description: >
+      Maps normalized CRM channel labels (lower-cased, whitespace collapsed)
+      to the canonical channel name and its reporting group. CRM channel
+      picklists drift ("PAID SEARCH", " paid search "); staging normalizes
+      the label and looks it up here, so a new spelling only needs a row.
+    config:
+      column_types:
+        channel_key: varchar
+        channel: varchar
+        channel_group: varchar
+        is_paid: boolean
+    columns:
+      - name: channel_key
+        data_tests:
+          - unique
+          - not_null
+      - name: channel
+        data_tests:
+          - not_null
+      - name: channel_group
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['Paid', 'Owned', 'Earned', 'Field', 'Partner']
+
+  - name: opportunity_stage_probabilities
+    description: >
+      Sales-ops configured win probability per opportunity stage, used to
+      turn open pipeline into expected revenue. An assumption owned by the
+      business, kept as data so it can be reviewed and changed without
+      touching SQL.
+    config:
+      column_types:
+        stage: varchar
+        stage_order: integer
+        win_probability: double
+        is_closed: boolean
+    columns:
+      - name: stage
+        data_tests:
+          - unique
+          - not_null
+      - name: win_probability
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1

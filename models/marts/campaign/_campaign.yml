@@ -1,0 +1,426 @@
+version: 2
+
+models:
+  - name: fct_campaign_attribution_roi
+    description: >
+      Campaign performance under each attribution model: one row per
+      campaign per attribution model (every campaign appears under every
+      model). Separates pipeline (open + won + lost) from realized won
+      revenue and from stage-weighted expected revenue, and relates them to
+      the campaign budget. budget_usd repeats on each model's row, so filter
+      to one attribution_model before summing. See the model SQL header for
+      exact metric definitions.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['campaign_id', 'attribution_model']
+    columns:
+      - name: campaign_id
+        data_type: integer
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_campaigns')
+                field: campaign_id
+      - name: campaign_name
+        data_type: varchar
+      - name: channel
+        data_type: varchar
+      - name: channel_group
+        data_type: varchar
+      - name: campaign_type
+        data_type: varchar
+      - name: attribution_model
+        data_type: varchar
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['first_touch', 'last_touch', 'linear', 'time_decay', 'u_shaped', 'w_shaped', 'markov']
+      - name: budget_usd
+        data_type: double
+        description: Campaign budget, used as its cost.
+      - name: credited_opportunities
+        data_type: double
+        description: Sum of attribution credit (fractional opportunity count).
+        data_tests: &non_negative
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: credited_won_deals
+        data_type: double
+        description: Sum of credit on closed-won opportunities.
+        data_tests: *non_negative
+      - name: credited_pipeline_usd
+        data_type: double
+        description: Credited amount across all opportunities (open, won and lost). Not revenue.
+        data_tests: *non_negative
+      - name: credited_open_pipeline_usd
+        data_type: double
+        description: Credited amount on still-open opportunities.
+        data_tests: *non_negative
+      - name: credited_won_revenue_usd
+        data_type: double
+        description: Credited amount on closed-won opportunities; the only realized revenue.
+        data_tests: *non_negative
+      - name: credited_lost_pipeline_usd
+        data_type: double
+        description: Credited amount on closed-lost opportunities.
+        data_tests: *non_negative
+      - name: credited_expected_revenue_usd
+        data_type: double
+        description: >
+          Won revenue plus open pipeline weighted by stage win probability
+          (seed opportunity_stage_probabilities). A forecast, not revenue.
+        data_tests: *non_negative
+      - name: cost_per_credited_opportunity_usd
+        data_type: double
+        description: budget_usd / credited_opportunities (NULL when no credit).
+      - name: cost_per_credited_won_deal_usd
+        data_type: double
+        description: budget_usd / credited_won_deals (NULL when no won credit).
+      - name: pipeline_to_budget_ratio
+        data_type: double
+        description: credited_pipeline_usd / budget_usd (NULL when budget is 0).
+      - name: won_revenue_roi
+        data_type: double
+        description: >
+          (credited_won_revenue_usd - budget_usd) / budget_usd. Revenue-based
+          (ignores margin) and only counts closed-won deals, so it understates
+          campaigns whose deals are still open. -1.0 means no won revenue.
+        data_tests: &roi_floor
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: -1
+      - name: expected_revenue_roi
+        data_type: double
+        description: (credited_expected_revenue_usd - budget_usd) / budget_usd.
+        data_tests: *roi_floor
+      - name: credited_win_rate
+        data_type: double
+        description: credited_won_deals / credited closed deals (won + lost).
+        data_tests: &unit_interval
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+      - name: pipeline_share_of_model
+        data_type: double
+        description: Campaign's share of all credited pipeline under this attribution model.
+        data_tests: *unit_interval
+      - name: expected_revenue_rank
+        data_type: bigint
+        description: Rank by credited expected revenue within the model (1 = highest).
+      - name: expected_roi_rank
+        data_type: bigint
+        description: Rank by expected_revenue_roi within the model (1 = best, NULL ROI last).
+
+  - name: fct_attribution_coverage
+    description: >
+      Attributed vs unattributed opportunities and pipeline by outcome
+      (open / won / lost). Unattributed = no recorded campaign touch on or
+      before the attribution date (sales-sourced deals, lost or late
+      tracking).
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: outcome
+        data_type: varchar
+        data_tests:
+          - unique
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['open', 'won', 'lost']
+      - name: opportunities
+        data_type: bigint
+      - name: attributed_opportunities
+        data_type: bigint
+      - name: unattributed_opportunities
+        data_type: bigint
+      - name: pipeline_usd
+        data_type: double
+      - name: attributed_pipeline_usd
+        data_type: double
+      - name: unattributed_pipeline_usd
+        data_type: double
+      - name: unattributed_pipeline_share
+        data_type: double
+        data_tests: *unit_interval
+
+  - name: fct_channel_performance
+    description: >
+      Campaign metrics rolled up to channel under each attribution model.
+      Budget is summed within one model; never sum across models.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['channel', 'attribution_model']
+    columns:
+      - name: channel_group
+        data_type: varchar
+      - name: channel
+        data_type: varchar
+        data_tests:
+          - not_null
+      - name: attribution_model
+        data_type: varchar
+      - name: campaigns
+        data_type: bigint
+      - name: budget_usd
+        data_type: double
+      - name: credited_opportunities
+        data_type: double
+      - name: credited_pipeline_usd
+        data_type: double
+      - name: credited_won_revenue_usd
+        data_type: double
+      - name: credited_expected_revenue_usd
+        data_type: double
+      - name: cost_per_credited_opportunity_usd
+        data_type: double
+      - name: expected_revenue_roi
+        data_type: double
+      - name: pipeline_share_of_model
+        data_type: double
+        data_tests: *unit_interval
+
+  - name: fct_campaign_scorecard
+    description: >
+      One row per campaign: consensus performance across attribution
+      models, how robust the ROI verdict is to the choice of model, funnel
+      volume, and segment flags (high pipeline / low win rate, efficient but
+      low volume, volume without value). See the model SQL header.
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: campaign_id
+        data_type: integer
+        data_tests: [unique, not_null]
+      - name: campaign_name
+        data_type: varchar
+      - name: channel
+        data_type: varchar
+      - name: channel_group
+        data_type: varchar
+      - name: budget_usd
+        data_type: double
+      - name: leads_count
+        data_type: bigint
+      - name: funnel_opportunities
+        data_type: bigint
+      - name: lead_to_opportunity_rate
+        data_type: double
+      - name: consensus_credited_opportunities
+        data_type: double
+      - name: consensus_credited_pipeline_usd
+        data_type: double
+      - name: consensus_expected_revenue_usd
+        data_type: double
+      - name: consensus_expected_revenue_roi
+        data_type: double
+      - name: consensus_pipeline_share
+        data_type: double
+      - name: consensus_win_rate
+        data_type: double
+      - name: min_pipeline_share
+        data_type: double
+      - name: max_pipeline_share
+        data_type: double
+      - name: first_touch_pipeline_share
+        data_type: double
+      - name: last_touch_pipeline_share
+        data_type: double
+      - name: markov_pipeline_share
+        data_type: double
+      - name: attribution_models
+        data_type: bigint
+      - name: profitable_models
+        data_type: bigint
+      - name: min_expected_revenue_roi
+        data_type: double
+      - name: max_expected_revenue_roi
+        data_type: double
+      - name: best_expected_revenue_rank
+        data_type: bigint
+      - name: worst_expected_revenue_rank
+        data_type: bigint
+      - name: revenue_rank_spread
+        data_type: bigint
+      - name: roi_robustness
+        data_type: varchar
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['profitable under every model', 'unprofitable under every model',
+                         'model-dependent', 'no budget']
+      - name: is_high_pipeline_low_win
+        data_type: boolean
+      - name: is_efficient_low_volume
+        data_type: boolean
+      - name: is_volume_without_value
+        data_type: boolean
+
+  - name: fct_revenue_concentration
+    description: >
+      Concentration of credited pipeline and won revenue across campaigns
+      per attribution model (HHI, effective number of campaigns, top-1 and
+      top-3 shares, campaigns needed for 80%). Shows how much "where does
+      revenue come from" depends on the attribution model.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['attribution_model', 'measure']
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "top_1_share <= top_3_share + 1e-9 and hhi <= top_1_share + 1e-9"
+    columns:
+      - name: attribution_model
+        data_type: varchar
+        data_tests: [not_null]
+      - name: measure
+        data_type: varchar
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['pipeline', 'won_revenue']
+      - name: campaigns_with_credit
+        data_type: bigint
+      - name: credited_usd
+        data_type: double
+      - name: hhi
+        data_type: double
+        description: Herfindahl-Hirschman index of campaign shares (sum of squared shares).
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1.000000001
+      - name: effective_campaigns
+        data_type: double
+        description: 1 / hhi; the number of equally sized campaigns with the same concentration.
+      - name: top_1_share
+        data_type: double
+      - name: top_3_share
+        data_type: double
+      - name: campaigns_for_80_pct
+        data_type: bigint
+        description: Fewest campaigns whose combined credit reaches 80% of the total.
+        data_tests: [not_null]
+      - name: top_campaign_id
+        data_type: integer
+      - name: top_campaign_name
+        data_type: varchar
+
+unit_tests:
+  - name: campaign_roi_metrics
+    description: >
+      Linear credits only. Opp 1 (won, $10k) is split 50/50 between
+      campaigns 1 and 2; opp 2 (open, Proposal stage at 40%, $4k) is all
+      campaign 1; opp 3 (lost, $2k) is split 50/50. Campaign 1 (budget
+      $2.5k): 2.0 credited opps, $10k pipeline = $4k open + $5k won + $1k
+      lost, expected revenue $5k + 0.4 * $4k = $6.6k, cost/opp $1,250,
+      cost/won deal $5,000, pipeline/budget 4.0, won ROI (5000-2500)/2500 =
+      1.0, expected ROI (6600-2500)/2500 = 1.64, win rate 0.5/1.0, pipeline
+      share 10k/16k. Campaign 2 has a $0 budget, so budget-denominated
+      ratios are NULL and it ranks last on ROI. Campaign 3 (budget $500)
+      earned no credit: ROI -1.0. Every campaign still appears under the
+      other models with zeros (share NULL: no pipeline; tied ranks).
+    model: fct_campaign_attribution_roi
+    given:
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, campaign_name: 'C1', budget_usd: 2500}
+          - {campaign_id: 2, campaign_name: 'C2', budget_usd: 0}
+          - {campaign_id: 3, campaign_name: 'C3', budget_usd: 500}
+      - input: ref('opportunity_stage_probabilities')
+        rows:
+          - {stage: 'Proposal', win_probability: 0.4}
+          - {stage: 'Closed Won', win_probability: 1.0}
+          - {stage: 'Closed Lost', win_probability: 0.0}
+      - input: ref('fct_attribution_credits')
+        rows:
+          - {attribution_model: linear, opportunity_id: 1, campaign_id: 1, campaign_member_id: 11, stage: 'Closed Won', is_closed: true, is_won: true, credit: 0.5, credited_amount: 5000}
+          - {attribution_model: linear, opportunity_id: 1, campaign_id: 2, campaign_member_id: 12, stage: 'Closed Won', is_closed: true, is_won: true, credit: 0.5, credited_amount: 5000}
+          - {attribution_model: linear, opportunity_id: 2, campaign_id: 1, campaign_member_id: 21, stage: 'Proposal', is_closed: false, is_won: false, credit: 1.0, credited_amount: 4000}
+          - {attribution_model: linear, opportunity_id: 3, campaign_id: 1, campaign_member_id: 31, stage: 'Closed Lost', is_closed: true, is_won: false, credit: 0.5, credited_amount: 1000}
+          - {attribution_model: linear, opportunity_id: 3, campaign_id: 2, campaign_member_id: 32, stage: 'Closed Lost', is_closed: true, is_won: false, credit: 0.5, credited_amount: 1000}
+    expect:
+      rows:
+        - {campaign_id: 1, attribution_model: first_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: first_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: first_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 1, attribution_model: last_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: last_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: last_touch, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 1, attribution_model: linear, credited_opportunities: 2.0, credited_won_deals: 0.5, credited_pipeline_usd: 10000, credited_open_pipeline_usd: 4000, credited_won_revenue_usd: 5000, credited_lost_pipeline_usd: 1000, credited_expected_revenue_usd: 6600, cost_per_credited_opportunity_usd: 1250, cost_per_credited_won_deal_usd: 5000, pipeline_to_budget_ratio: 4.0, won_revenue_roi: 1.0, expected_revenue_roi: 1.64, credited_win_rate: 0.5, pipeline_share_of_model: 0.625, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: linear, credited_opportunities: 1.0, credited_won_deals: 0.5, credited_pipeline_usd: 6000, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 5000, credited_lost_pipeline_usd: 1000, credited_expected_revenue_usd: 5000, cost_per_credited_opportunity_usd: 0.0, cost_per_credited_won_deal_usd: 0.0, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: 0.5, pipeline_share_of_model: 0.375, expected_revenue_rank: 2, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: linear, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: 0.0, expected_revenue_rank: 3, expected_roi_rank: 2}
+        - {campaign_id: 1, attribution_model: time_decay, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: time_decay, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: time_decay, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 1, attribution_model: u_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: u_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: u_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 1, attribution_model: w_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: w_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: w_shaped, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 1, attribution_model: markov, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+        - {campaign_id: 2, attribution_model: markov, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: null, won_revenue_roi: null, expected_revenue_roi: null, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 3}
+        - {campaign_id: 3, attribution_model: markov, credited_opportunities: 0, credited_won_deals: 0, credited_pipeline_usd: 0, credited_open_pipeline_usd: 0, credited_won_revenue_usd: 0, credited_lost_pipeline_usd: 0, credited_expected_revenue_usd: 0, cost_per_credited_opportunity_usd: null, cost_per_credited_won_deal_usd: null, pipeline_to_budget_ratio: 0.0, won_revenue_roi: -1.0, expected_revenue_roi: -1.0, credited_win_rate: null, pipeline_share_of_model: null, expected_revenue_rank: 1, expected_roi_rank: 1}
+
+  - name: attribution_coverage_splits_by_outcome
+    description: >
+      Opp 1 (won, $1k) and opp 2 (open, $2k) have touches; opp 3 (won, $4k,
+      sales-sourced) and opp 4 (open, $8k) do not. No lost deals: the lost
+      row still appears, with zeros and a NULL share.
+    model: fct_attribution_coverage
+    given:
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, amount_usd: 1000, is_closed: true, is_won: true}
+          - {opportunity_id: 2, amount_usd: 2000, is_closed: false, is_won: false}
+          - {opportunity_id: 3, amount_usd: 4000, is_closed: true, is_won: true}
+          - {opportunity_id: 4, amount_usd: 8000, is_closed: false, is_won: false}
+      - input: ref('int_opportunity_touches')
+        rows:
+          - {opportunity_id: 1, campaign_member_id: 1}
+          - {opportunity_id: 2, campaign_member_id: 2}
+          - {opportunity_id: 2, campaign_member_id: 3}
+    expect:
+      rows:
+        - {outcome: open, opportunities: 2, attributed_opportunities: 1, unattributed_opportunities: 1, pipeline_usd: 10000, attributed_pipeline_usd: 2000, unattributed_pipeline_usd: 8000, unattributed_pipeline_share: 0.8}
+        - {outcome: won, opportunities: 2, attributed_opportunities: 1, unattributed_opportunities: 1, pipeline_usd: 5000, attributed_pipeline_usd: 1000, unattributed_pipeline_usd: 4000, unattributed_pipeline_share: 0.8}
+        - {outcome: lost, opportunities: 0, attributed_opportunities: 0, unattributed_opportunities: 0, pipeline_usd: 0, attributed_pipeline_usd: 0, unattributed_pipeline_usd: 0, unattributed_pipeline_share: null}
+
+  - name: revenue_concentration_metrics
+    description: >
+      Shares 0.5 / 0.375 / 0.125 (binary-exact) give HHI 0.40625, 2.46
+      effective campaigns, top-1 0.5 and 2 campaigns to reach 80%. A
+      campaign with zero credit is excluded.
+    model: fct_revenue_concentration
+    given:
+      - input: ref('fct_campaign_attribution_roi')
+        rows:
+          - {attribution_model: linear, campaign_id: 1, campaign_name: A, credited_pipeline_usd: 400.0, credited_won_revenue_usd: 0.0}
+          - {attribution_model: linear, campaign_id: 2, campaign_name: B, credited_pipeline_usd: 300.0, credited_won_revenue_usd: 100.0}
+          - {attribution_model: linear, campaign_id: 3, campaign_name: C, credited_pipeline_usd: 100.0, credited_won_revenue_usd: 0.0}
+          - {attribution_model: linear, campaign_id: 4, campaign_name: D, credited_pipeline_usd: 0.0, credited_won_revenue_usd: 0.0}
+    expect:
+      rows:
+        - {attribution_model: linear, measure: pipeline, campaigns_with_credit: 3, credited_usd: 800.0, hhi: 0.40625, effective_campaigns: 2.4615384615384617, top_1_share: 0.5, top_3_share: 1.0, campaigns_for_80_pct: 2, top_campaign_id: 1, top_campaign_name: A}
+        - {attribution_model: linear, measure: won_revenue, campaigns_with_credit: 1, credited_usd: 100.0, hhi: 1.0, effective_campaigns: 1.0, top_1_share: 1.0, top_3_share: 1.0, campaigns_for_80_pct: 1, top_campaign_id: 2, top_campaign_name: B}

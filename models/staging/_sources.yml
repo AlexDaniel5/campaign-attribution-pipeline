@@ -3,17 +3,64 @@ version: 2
 sources:
   - name: raw
     description: >
-      Synthetic Salesforce / Marketo shaped CRM data loaded by the Python
-      generator (campaign_attribution.build_warehouse). All data is fake.
+      Synthetic Salesforce / Marketo shaped CRM extracts loaded by
+      campaign_attribution.loader. Every row carries _extract_date (the
+      business date of the extract) and _loaded_at (wall-clock load time,
+      used for freshness). All data is fake.
     schema: raw
+    config:
+      loaded_at_field: _loaded_at
+      freshness:
+        warn_after: {count: 26, period: hour}
+        error_after: {count: 74, period: hour}
     tables:
       - name: raw_campaigns
-        description: Marketing campaigns.
+        description: Marketing campaigns (full state per extract).
+        columns:
+          - name: campaign_id
+            data_tests: [unique, not_null]
       - name: raw_leads
-        description: Inbound/outbound leads with MQL and conversion flags.
+        description: Leads with MQL and conversion flags (full state per extract).
+        columns:
+          - name: lead_id
+            data_tests: [unique, not_null]
       - name: raw_contacts
-        description: Contacts created when a lead converts.
+        description: Contacts created when a lead converts (full state per extract).
+        columns:
+          - name: contact_id
+            data_tests: [unique, not_null]
       - name: raw_campaign_members
-        description: Campaign membership events (the attribution touches).
+        description: >
+          Append-only change feed of campaign membership rows (the
+          attribution touches). The same campaign_member_id can appear
+          several times: status updates, late syncs and duplicate
+          re-deliveries. Deduplicated by int_campaign_touches.
+        columns:
+          - name: campaign_member_id
+            data_tests: [not_null]
+          - name: last_modified_date
+            data_tests: [not_null]
       - name: raw_opportunities
-        description: Sales opportunities tied to a contact.
+        description: Sales opportunities (full state per extract).
+        columns:
+          - name: opportunity_id
+            data_tests: [unique, not_null]
+          - name: last_modified_date
+            data_tests: [not_null]
+
+  - name: simulation
+    description: >
+      SIMULATION-ONLY ground truth written by the generator. A real CRM
+      never provides this; it exists so attribution models can be scored
+      against the campaigns' true incremental impact. Nothing outside the
+      model-evaluation marts may depend on it.
+    schema: simulation
+    tables:
+      - name: sim_campaign_ground_truth
+        description: >
+          True incremental opportunities, pipeline and won revenue per
+          campaign as of the snapshot date, from counterfactual replays of
+          every lead journey without that campaign.
+        columns:
+          - name: campaign_id
+            data_tests: [unique, not_null]

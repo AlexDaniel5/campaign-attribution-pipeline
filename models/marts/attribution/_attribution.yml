@@ -1,35 +1,190 @@
 version: 2
 
+# The stacked fct_attribution_credits table and the per-model views share
+# one output schema (macro attribution_output_columns). The column list,
+# contract and tests are defined once here and reused via YAML anchors.
+
 models:
-  - name: fct_attribution_first_touch
-    description: First-touch attribution credit per opportunity touch.
+  - name: fct_attribution_credits
+    description: >
+      All attribution models stacked: one row per opportunity touch per
+      attribution model. Filter to one attribution_model before summing
+      credited_amount.
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              ['attribution_model', 'opportunity_id', 'campaign_member_id']
     columns: &attribution_columns
       - name: opportunity_id
-        tests:
+        data_type: integer
+        data_tests:
           - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_opportunities')
+                field: opportunity_id
       - name: campaign_id
-        tests:
+        data_type: integer
+        data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('stg_campaigns')
                 field: campaign_id
+      - name: channel
+        data_type: varchar
+      - name: campaign_member_id
+        data_type: integer
+        description: The touch (campaign membership) receiving credit.
+        data_tests:
+          - not_null
+      - name: touch_date
+        data_type: date
+      - name: touch_rank
+        data_type: bigint
+        description: 1-based position of the touch in the opportunity's sequence.
+      - name: total_touches
+        data_type: bigint
+      - name: days_to_attribution_date
+        data_type: bigint
+        description: >
+          Days from the touch to the opportunity's attribution date (its
+          created date by default; see var attribution_cutoff).
+      - name: stage
+        data_type: varchar
+      - name: is_closed
+        data_type: boolean
+      - name: is_won
+        data_type: boolean
+      - name: amount_usd
+        data_type: double
+        description: Full opportunity amount (repeats on every touch row).
+      - name: attribution_model
+        data_type: varchar
+        data_tests:
+          - not_null
       - name: credit
-        tests:
+        data_type: double
+        description: Share of the opportunity credited to this touch; sums to 1.0 per opportunity.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+      - name: credited_amount
+        data_type: double
+        description: credit * amount_usd. Sums to amount_usd per opportunity.
+        data_tests:
           - not_null
 
+  - name: fct_attribution_first_touch
+    description: >
+      First-touch attribution: 100% to the earliest touch. One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__first_touch).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
+    columns: *attribution_columns
+
   - name: fct_attribution_last_touch
-    description: Last-touch attribution credit per opportunity touch.
+    description: >
+      Last-touch attribution: 100% to the final touch on or before the attribution date. One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__last_touch).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
     columns: *attribution_columns
 
   - name: fct_attribution_linear
-    description: Linear attribution credit per opportunity touch.
+    description: >
+      Linear attribution: an equal share per touch. One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__linear).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
     columns: *attribution_columns
 
   - name: fct_attribution_time_decay
-    description: Time-decay (7-day half-life) attribution credit per opportunity touch.
+    description: >
+      Time-decay attribution (half-life var time_decay_half_life_days). One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__time_decay).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
+    columns: *attribution_columns
+
+  - name: fct_attribution_u_shaped
+    description: >
+      U-shaped attribution (first/last anchor share var u_shaped_anchor_share). One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__u_shaped).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
     columns: *attribution_columns
 
   - name: fct_attribution_w_shaped
-    description: W-shaped attribution credit per opportunity touch.
+    description: >
+      W-shaped attribution (anchor share var w_shaped_anchor_share). One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__w_shaped).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
+    columns: *attribution_columns
+
+  - name: fct_attribution_markov
+    description: >
+      Data-driven Markov-chain (removal effect) attribution. One row per opportunity touch; a view over
+      fct_attribution_credits (logic in int_attribution__markov).
+    config:
+      contract:
+        enforced: true
+    data_tests:
+      - credit_sums_to_one
+      - reconciles_to_pipeline
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
     columns: *attribution_columns

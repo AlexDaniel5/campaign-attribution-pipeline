@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: fct_opportunity_history
+    description: >
+      Opportunity versions from the snp_opportunities snapshot (SCD type 2),
+      with stage, amount and forecast close-date changes versus the previous
+      version. Accrues one version per change observed across pipeline runs.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'version_number']
+    columns:
+      - name: opportunity_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_opportunities')
+                field: opportunity_id

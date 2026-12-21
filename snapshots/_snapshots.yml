@@ -1,0 +1,25 @@
+snapshots:
+  - name: snp_opportunities
+    description: >
+      Type 2 history of opportunities: a new version whenever the CRM's
+      last_modified_date moves (stage changes, amount revisions, forecast
+      close-date pushes, closing). Built from the full-state extract (via the
+      light stg_opportunities view, which supplies a timestamp updated_at),
+      so history accrues across pipeline runs.
+    relation: ref('stg_opportunities')
+    config:
+      schema: snapshots
+      unique_key: opportunity_id
+      strategy: timestamp
+      updated_at: last_modified_at
+      hard_deletes: invalidate
+
+  - name: snp_campaigns
+    description: Type 2 history of campaigns (budget revisions, activation).
+    relation: ref('stg_campaigns')
+    config:
+      schema: snapshots
+      unique_key: campaign_id
+      strategy: timestamp
+      updated_at: last_modified_at
+      hard_deletes: invalidate

@@ -7,6 +7,7 @@ select
     opportunity_count,
     won_count
 from {{ ref('fct_campaign_funnel') }}
-where leads_count < mql_count
-   or mql_count < opportunity_count
-   or opportunity_count < won_count
+where
+    leads_count < mql_count
+    or mql_count < opportunity_count
+    or opportunity_count < won_count

@@ -1,4 +1,20 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["python_tests"]
-addopts = "-q"
+addopts = "-q -m 'not integration'"
+markers = [
+    "integration: runs the full pipeline with dbt (slow); select with -m integration",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["dbt_packages", "target"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, pyupgrade, bugbear, simplify
+select = ["E", "W", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Inline SVG/HTML template strings read better unwrapped.
+"campaign_attribution/report.py" = ["E501"]

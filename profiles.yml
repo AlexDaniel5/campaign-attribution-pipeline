@@ -9,3 +9,6 @@ campaign_attribution:
       path: "{{ env_var('DUCKDB_PATH', 'warehouse.duckdb') }}"
       schema: main
       threads: 4
+      # Python models import campaign_attribution (e.g. the Markov
+      # algorithm); dbt runs from the repo root, which holds the package.
+      module_paths: ["."]

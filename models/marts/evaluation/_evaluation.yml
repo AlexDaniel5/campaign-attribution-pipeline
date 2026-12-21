@@ -1,0 +1,107 @@
+version: 2
+
+models:
+  - name: fct_time_decay_sensitivity
+    description: >
+      Credited pipeline per campaign under each half-life in
+      var('time_decay_sensitivity_half_lives'): how much time-decay
+      conclusions depend on an arbitrary parameter.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['half_life_days', 'campaign_id']
+    columns:
+      - name: pipeline_share
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+
+  - name: fct_campaign_credit_vs_truth
+    description: >
+      SIMULATION ONLY. Credited pipeline share per campaign and model next
+      to the campaign's share of true incremental pipeline.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['campaign_id', 'attribution_model']
+
+  - name: fct_attribution_model_evaluation
+    description: >
+      SIMULATION ONLY. Accuracy of each attribution model against the
+      ground truth: share error (total variation distance), Spearman rank
+      correlation, top-5 overlap, largest over/under-credit.
+    columns:
+      - name: attribution_model
+        data_tests: [unique, not_null]
+      - name: share_error_tvd
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+
+  - name: fct_budget_reallocation_scenarios
+    description: >
+      What-if: shift var('reallocation_share') of budget from the bottom-
+      to the top-quartile campaigns as ranked by each decision_model, and
+      project the pipeline change under each evaluation_basis (every model
+      and, in the simulation, ground_truth), assuming pipeline scales with
+      budget ^ var('budget_response_elasticity').
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['decision_model', 'evaluation_basis']
+
+unit_tests:
+  - name: model_evaluation_scores_against_truth
+    description: >
+      Two campaigns. Truth: 75% / 25% of incremental pipeline. Model "good"
+      credits 70% / 30% (TVD 0.05, same ranking); model "bad" credits
+      20% / 80% (TVD 0.55, reversed ranking).
+    model: fct_attribution_model_evaluation
+    given:
+      - input: ref('fct_campaign_credit_vs_truth')
+        rows:
+          - {campaign_id: 1, campaign_name: 'C1', attribution_model: good, credited_pipeline_share: 0.70, true_pipeline_share: 0.75, share_error: -0.05, credited_rank: 1, true_rank: 1}
+          - {campaign_id: 2, campaign_name: 'C2', attribution_model: good, credited_pipeline_share: 0.30, true_pipeline_share: 0.25, share_error: 0.05, credited_rank: 2, true_rank: 2}
+          - {campaign_id: 1, campaign_name: 'C1', attribution_model: bad, credited_pipeline_share: 0.25, true_pipeline_share: 0.75, share_error: -0.5, credited_rank: 2, true_rank: 1}
+          - {campaign_id: 2, campaign_name: 'C2', attribution_model: bad, credited_pipeline_share: 0.75, true_pipeline_share: 0.25, share_error: 0.5, credited_rank: 1, true_rank: 2}
+    expect:
+      rows:
+        - {attribution_model: good, campaigns: 2, share_error_tvd: 0.05, rank_correlation: 1.0, top5_overlap: 2, most_overcredited_campaign: 'C2', accuracy_rank: 1}
+        - {attribution_model: bad, campaigns: 2, share_error_tvd: 0.5, rank_correlation: -1.0, top5_overlap: 2, most_overcredited_campaign: 'C2', accuracy_rank: 2}
+
+  - name: budget_reallocation_moves_bottom_to_top_quartile
+    description: >
+      Four campaigns with $1,000 budget each, ranked by model m from worst
+      (1) to best (4). 20% of campaign 1's budget ($200) moves to campaign
+      4. With elasticity 0.5, campaign 4's pipeline ($1,000) grows by
+      sqrt(1.2) - 1 and campaign 1's ($400) shrinks by 1 - sqrt(0.8).
+      Ground truth says campaign 4 is not incremental (truth pipeline 0)
+      while campaign 1 is ($1,000), so the same move destroys value.
+    model: fct_budget_reallocation_scenarios
+    overrides:
+      vars:
+        reallocation_share: 0.2
+        budget_response_elasticity: 0.5
+    given:
+      - input: ref('fct_campaign_attribution_roi')
+        rows:
+          - {campaign_id: 1, attribution_model: m, budget_usd: 1000, credited_pipeline_usd: 400, expected_revenue_roi: -0.5}
+          - {campaign_id: 2, attribution_model: m, budget_usd: 1000, credited_pipeline_usd: 0, expected_revenue_roi: 0.0}
+          - {campaign_id: 3, attribution_model: m, budget_usd: 1000, credited_pipeline_usd: 0, expected_revenue_roi: 0.5}
+          - {campaign_id: 4, attribution_model: m, budget_usd: 1000, credited_pipeline_usd: 1000, expected_revenue_roi: 2.0}
+      - input: source('simulation', 'sim_campaign_ground_truth')
+        rows:
+          - {campaign_id: 1, true_incremental_pipeline_usd: 1000}
+          - {campaign_id: 2, true_incremental_pipeline_usd: 0}
+          - {campaign_id: 3, true_incremental_pipeline_usd: 0}
+          - {campaign_id: 4, true_incremental_pipeline_usd: 0}
+    expect:
+      rows:
+        - {decision_model: m, evaluation_basis: m, budget_moved_usd: 200, campaigns_cut: 1, campaigns_boosted: 1, baseline_pipeline_usd: 1400, projected_pipeline_change_usd: 53.215991410298486}
+        - {decision_model: m, evaluation_basis: ground_truth, budget_moved_usd: 200, campaigns_cut: 1, campaigns_boosted: 1, baseline_pipeline_usd: 1000, projected_pipeline_change_usd: -105.57280900008415}

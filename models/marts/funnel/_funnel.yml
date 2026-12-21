@@ -4,26 +4,135 @@ models:
   - name: fct_campaign_funnel
     description: >
       Demand-generation funnel per campaign: lead -> MQL -> opportunity
-      -> closed-won counts and stage conversion rates.
+      -> closed-won counts and stage conversion rates. A lead only counts
+      at a stage if the campaign touched it before it reached that stage.
+      Every campaign appears, with zero counts if it has no members.
+    config:
+      contract:
+        enforced: true
     columns:
       - name: campaign_id
+        data_type: integer
         description: Primary key (one row per campaign).
-        tests:
+        data_tests:
           - unique
           - not_null
           - relationships:
               arguments:
                 to: ref('stg_campaigns')
                 field: campaign_id
+      - name: campaign_name
+        data_type: varchar
+      - name: channel
+        data_type: varchar
+      - name: campaign_type
+        data_type: varchar
       - name: leads_count
-        tests:
+        data_type: bigint
+        description: Distinct leads the campaign touched (at any time).
+        data_tests:
           - not_null
       - name: mql_count
-        tests:
+        data_type: bigint
+        description: Leads the campaign touched on or before their MQL date.
+        data_tests:
           - not_null
       - name: opportunity_count
-        tests:
+        data_type: bigint
+        description: >
+          MQL-stage leads with an opportunity created on or after the
+          campaign's first touch.
+        data_tests:
           - not_null
       - name: won_count
-        tests:
+        data_type: bigint
+        description: Opportunity-stage leads where one of those opportunities was won.
+        data_tests:
           - not_null
+      - name: lead_to_mql_rate
+        data_type: double
+        data_tests: &rate_tests
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+      - name: mql_to_opp_rate
+        data_type: double
+        data_tests: *rate_tests
+      - name: opp_to_won_rate
+        data_type: double
+        data_tests: *rate_tests
+      - name: lead_to_won_rate
+        data_type: double
+        data_tests: *rate_tests
+
+unit_tests:
+  - name: funnel_only_counts_touches_before_each_stage
+    description: >
+      Campaign 1 touches lead 100 before its MQL, so the lead counts through
+      to closed-won. Campaign 2 touches the same lead only after it became
+      an MQL, so it gets the lead but no MQL/opportunity/won credit (the old
+      logic credited it with all three). Lead 200 is touched by campaign 1
+      before MQL (and again after); its opportunity was lost. Lead 400 is
+      touched on its MQL date, which counts. Lead 300 never became an MQL.
+      Campaign 3 has no members and still appears with zero counts.
+    model: fct_campaign_funnel
+    given:
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, campaign_name: 'C1', channel: 'Email', campaign_type: 'Inbound'}
+          - {campaign_id: 2, campaign_name: 'C2', channel: 'Webinar', campaign_type: 'Nurture'}
+          - {campaign_id: 3, campaign_name: 'C3', channel: 'Events', campaign_type: 'Field'}
+      - input: ref('stg_leads')
+        rows:
+          - {lead_id: 100, is_mql: true, mql_date: '2026-02-01'}
+          - {lead_id: 200, is_mql: true, mql_date: '2026-02-01'}
+          - {lead_id: 300, is_mql: false, mql_date: null}
+          - {lead_id: 400, is_mql: true, mql_date: '2026-02-01'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 100}
+          - {contact_id: 20, lead_id: 200}
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, contact_id: 10, created_date: '2026-03-01', is_won: true}
+          - {opportunity_id: 2, contact_id: 20, created_date: '2026-03-01', is_won: false}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 100, touch_date: '2026-01-15'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 100, touch_date: '2026-02-15'}
+          - {campaign_member_id: 3, campaign_id: 1, lead_id: 200, touch_date: '2026-01-20'}
+          - {campaign_member_id: 4, campaign_id: 1, lead_id: 200, touch_date: '2026-02-20'}
+          - {campaign_member_id: 5, campaign_id: 2, lead_id: 300, touch_date: '2026-01-10'}
+          - {campaign_member_id: 6, campaign_id: 1, lead_id: 400, touch_date: '2026-02-01'}
+    expect:
+      rows:
+        - {campaign_id: 1, leads_count: 3, mql_count: 3, opportunity_count: 2, won_count: 1, lead_to_mql_rate: 1.0, mql_to_opp_rate: 0.6667, opp_to_won_rate: 0.5, lead_to_won_rate: 0.3333}
+        - {campaign_id: 2, leads_count: 2, mql_count: 0, opportunity_count: 0, won_count: 0, lead_to_mql_rate: 0.0, mql_to_opp_rate: null, opp_to_won_rate: null, lead_to_won_rate: 0.0}
+        - {campaign_id: 3, leads_count: 0, mql_count: 0, opportunity_count: 0, won_count: 0, lead_to_mql_rate: null, mql_to_opp_rate: null, opp_to_won_rate: null, lead_to_won_rate: null}
+
+  - name: funnel_requires_opportunity_after_first_touch
+    description: >
+      The lead is touched before its MQL date, but its only opportunity was
+      created before the campaign's first touch, so the campaign gets MQL
+      credit and no opportunity credit.
+    model: fct_campaign_funnel
+    given:
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, campaign_name: 'C1', channel: 'Email', campaign_type: 'Inbound'}
+      - input: ref('stg_leads')
+        rows:
+          - {lead_id: 100, is_mql: true, mql_date: '2026-03-01'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 100}
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, contact_id: 10, created_date: '2026-01-01', is_won: true}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 100, touch_date: '2026-02-01'}
+    expect:
+      rows:
+        - {campaign_id: 1, leads_count: 1, mql_count: 1, opportunity_count: 0, won_count: 0}

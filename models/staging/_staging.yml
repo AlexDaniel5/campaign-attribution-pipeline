@@ -3,48 +3,82 @@ version: 2
 models:
   - name: stg_campaigns
     description: Cleaned campaign dimension.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "end_date >= start_date"
     columns:
       - name: campaign_id
         description: Primary key.
-        tests:
+        data_tests:
           - unique
           - not_null
       - name: channel
-        tests:
+        description: >
+          Canonical channel from the channel_mapping seed. NULL means the
+          CRM label (channel_label) has no mapping row yet.
+        data_tests:
+          - not_null
           - accepted_values:
               arguments:
                 values: ['Email', 'Paid Search', 'Paid Social', 'Webinar',
                          'Content Syndication', 'Organic Search', 'Events', 'Referral']
+      - name: channel_group
+        data_tests:
+          - not_null
       - name: campaign_type
-        tests:
+        data_tests:
           - accepted_values:
               arguments:
                 values: ['Inbound', 'Outbound', 'Nurture', 'Field', 'Partner']
+      - name: start_date
+        data_tests:
+          - not_null
+      - name: end_date
+        data_tests:
+          - not_null
+      - name: budget_usd
+        description: Campaign budget, used as the campaign's cost in ROI metrics.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
 
   - name: stg_leads
     description: Cleaned lead records with funnel flags.
     columns:
       - name: lead_id
         description: Primary key.
-        tests:
+        data_tests:
           - unique
           - not_null
       - name: lead_status
-        tests:
+        data_tests:
           - accepted_values:
               arguments:
                 values: ['New', 'Working', 'Nurture', 'MQL', 'Converted', 'Disqualified']
       - name: lead_source
-        tests:
+        description: Missing for some leads (left NULL rather than guessed).
+        data_tests:
           - accepted_values:
               arguments:
                 values: ['Website', 'Webinar', 'Trade Show', 'Content',
                          'Referral', 'Cold Outreach', 'Social']
+      - name: company_segment
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['SMB', 'Mid-Market', 'Enterprise']
       - name: is_mql
-        tests:
+        data_tests:
+          - not_null
+      - name: is_converted
+        data_tests:
           - not_null
       - name: created_date
-        tests:
+        data_tests:
           - not_null
 
   - name: stg_contacts
@@ -52,12 +86,16 @@ models:
     columns:
       - name: contact_id
         description: Primary key.
-        tests:
+        data_tests:
           - unique
           - not_null
       - name: lead_id
-        description: Foreign key to stg_leads.
-        tests:
+        description: >
+          Foreign key to stg_leads. A lead converts into at most one
+          contact; attribution relies on this to map an opportunity back
+          to a single lead's touches.
+        data_tests:
+          - unique
           - not_null
           - relationships:
               arguments:
@@ -65,16 +103,17 @@ models:
                 field: lead_id
 
   - name: stg_campaign_members
-    description: Campaign membership events; these are the attribution touches.
+    description: >
+      Every delivered version of every campaign membership row (status
+      updates, late syncs, duplicate re-deliveries). One row per touch
+      lives in int_campaign_touches, where campaign_member_id is unique.
     columns:
       - name: campaign_member_id
-        description: Primary key.
-        tests:
-          - unique
+        data_tests:
           - not_null
       - name: campaign_id
         description: Foreign key to stg_campaigns.
-        tests:
+        data_tests:
           - not_null
           - relationships:
               arguments:
@@ -82,44 +121,63 @@ models:
                 field: campaign_id
       - name: lead_id
         description: Foreign key to stg_leads.
-        tests:
+        data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('stg_leads')
                 field: lead_id
       - name: member_status
-        tests:
+        data_tests:
           - accepted_values:
               arguments:
                 values: ['Sent', 'Delivered', 'Opened', 'Clicked',
                          'Responded', 'Registered', 'Attended']
+      - name: touch_date
+        data_tests:
+          - not_null
 
   - name: stg_opportunities
     description: Sales opportunities tied to a contact.
     columns:
       - name: opportunity_id
         description: Primary key.
-        tests:
+        data_tests:
           - unique
           - not_null
       - name: contact_id
         description: Foreign key to stg_contacts.
-        tests:
+        data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('stg_contacts')
                 field: contact_id
       - name: stage
-        tests:
+        data_tests:
           - accepted_values:
               arguments:
                 values: ['Prospecting', 'Qualification', 'Proposal',
                          'Negotiation', 'Closed Won', 'Closed Lost']
       - name: amount_usd
-        tests:
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                inclusive: false
+      - name: created_date
+        data_tests:
+          - not_null
+      - name: close_date
+        description: >
+          Actual close date for closed opportunities; the forecast
+          (expected) close date for open ones.
+        data_tests:
+          - not_null
+      - name: is_closed
+        data_tests:
           - not_null
       - name: is_won
-        tests:
+        data_tests:
           - not_null

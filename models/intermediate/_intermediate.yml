@@ -1,31 +1,378 @@
 version: 2
 
 models:
+  - name: int_campaign_touches
+    description: >
+      One row per campaign touch: the latest delivered version of each
+      campaign_member_id. Incremental (delete+insert); reprocesses the
+      extracts within var('touch_lookback_days') of the newest one already
+      loaded, so late arrivals, status updates and duplicate deliveries
+      are handled, and re-runs are idempotent.
+    columns:
+      - name: campaign_member_id
+        data_tests:
+          - unique
+          - not_null
+      - name: campaign_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_campaigns')
+                field: campaign_id
+      - name: lead_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_leads')
+                field: lead_id
+      - name: touch_date
+        data_tests:
+          - not_null
+      - name: sync_lag_days
+        description: Days between the touch and the CRM recording it (late arrivals).
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+
   - name: int_opportunity_touches
     description: >
-      Ordered campaign touches per opportunity, the shared input to the
-      five attribution marts.
+      Ordered campaign touches per opportunity, the shared input of every
+      attribution model. Touches are included up to the opportunity's
+      attribution date: its created date by default, or with
+      var attribution_cutoff = close, the close date for closed
+      opportunities and var as_of_date for open ones.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['opportunity_id', 'campaign_member_id']
     columns:
       - name: opportunity_id
-        tests:
+        data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('stg_opportunities')
                 field: opportunity_id
       - name: campaign_id
-        tests:
-          - not_null
-          - relationships:
-              arguments:
-                to: ref('stg_campaigns')
-                field: campaign_id
-      - name: touch_rank
-        tests:
-          - not_null
-      - name: total_touches
-        tests:
+        data_tests:
           - not_null
       - name: touch_date
-        tests:
+        data_tests:
           - not_null
+      - name: attribution_date
+        description: Created date (default), or close date / var as_of_date when var attribution_cutoff = close.
+        data_tests:
+          - not_null
+      - name: touch_rank
+        description: 1-based order of the touch (by touch_date, then campaign_member_id).
+        data_tests:
+          - not_null
+      - name: total_touches
+        data_tests:
+          - not_null
+      - name: days_to_attribution_date
+        description: Days from the touch to the attribution date; never negative.
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+
+  - name: int_lead_journeys
+    description: >
+      Ordered campaign path and conversion flag per marketing lead old
+      enough to have converted: training data for the Markov model.
+      Converting paths are cut at the opportunity created date (no
+      post-conversion touches: they cannot have caused it).
+    columns:
+      - name: lead_id
+        data_tests:
+          - unique
+          - not_null
+      - name: path_length
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+
+  - name: int_markov_campaign_weights
+    description: >
+      Markov-chain removal effect and normalized weight per campaign
+      (dbt Python model; algorithm in campaign_attribution/markov.py).
+    columns:
+      - name: campaign_id
+        data_tests:
+          - unique
+          - not_null
+      - name: removal_effect
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+      - name: markov_weight
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+
+unit_tests:
+  - name: campaign_touches_keep_latest_version
+    description: >
+      Full build. Member 1 was delivered as Registered, then updated to
+      Attended: the update wins. Member 2 was delivered twice with
+      identical content: one row. Member 3 arrived 30 days after the touch
+      (late sync): kept, with its sync lag.
+    model: int_campaign_touches
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_campaign_members')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Registered, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Attended, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-09', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 20, member_status: Clicked, touch_date: '2026-05-03', created_date: '2026-05-03', last_modified_date: '2026-05-03', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 20, member_status: Clicked, touch_date: '2026-05-03', created_date: '2026-05-03', last_modified_date: '2026-05-03', _extract_date: '2026-06-30', _loaded_at: '2026-06-30 06:00:00'}
+          - {campaign_member_id: 3, campaign_id: 3, lead_id: 30, member_status: Responded, touch_date: '2026-05-20', created_date: '2026-06-19', last_modified_date: '2026-06-19', _extract_date: '2026-06-30', _loaded_at: '2026-06-30 06:00:00'}
+    expect:
+      rows:
+        - {campaign_member_id: 1, member_status: Attended, last_modified_date: '2026-05-09', sync_lag_days: 0, _extract_date: '2026-05-31'}
+        - {campaign_member_id: 2, member_status: Clicked, last_modified_date: '2026-05-03', sync_lag_days: 0, _extract_date: '2026-06-30'}
+        - {campaign_member_id: 3, member_status: Responded, last_modified_date: '2026-06-19', sync_lag_days: 30, _extract_date: '2026-06-30'}
+
+  - name: campaign_touches_incremental_processes_only_new_extracts
+    description: >
+      Incremental run. The table already holds the 2026-05-31 extract.
+      Only extracts on or after 2026-05-31 - 3 days are read, so the
+      2026-04-30 version of member 4 is not reprocessed; the new extract
+      brings an update to member 1 and a late-arriving member 5.
+    model: int_campaign_touches
+    overrides:
+      macros:
+        is_incremental: true
+      vars:
+        touch_lookback_days: 3
+    given:
+      # SQL format: dbt cannot read the columns of `this` from a table that
+      # does not exist yet (fresh warehouse), so the fixture declares them.
+      - input: this
+        format: sql
+        rows: |
+          select
+              cast(campaign_member_id as integer) as campaign_member_id,
+              cast(null as integer) as campaign_id,
+              cast(null as integer) as lead_id,
+              member_status,
+              cast(null as date) as touch_date,
+              cast(null as date) as created_date,
+              cast(null as date) as last_modified_date,
+              cast(null as bigint) as sync_lag_days,
+              cast(_extract_date as date) as _extract_date
+          from (values (1, 'Registered', '2026-05-31'), (4, 'Clicked', '2026-04-30'))
+              as t (campaign_member_id, member_status, _extract_date)
+      - input: ref('stg_campaign_members')
+        rows:
+          - {campaign_member_id: 4, campaign_id: 4, lead_id: 40, member_status: Clicked, touch_date: '2026-04-02', created_date: '2026-04-02', last_modified_date: '2026-04-02', _extract_date: '2026-04-30', _loaded_at: '2026-04-30 06:00:00'}
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Registered, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Attended, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-06-02', _extract_date: '2026-06-30', _loaded_at: '2026-06-30 06:00:00'}
+          - {campaign_member_id: 5, campaign_id: 5, lead_id: 50, member_status: Responded, touch_date: '2026-04-15', created_date: '2026-06-20', last_modified_date: '2026-06-20', _extract_date: '2026-06-30', _loaded_at: '2026-06-30 06:00:00'}
+    expect:
+      rows:
+        - {campaign_member_id: 1, member_status: Attended, sync_lag_days: 0}
+        - {campaign_member_id: 5, member_status: Responded, sync_lag_days: 66}
+
+  - name: campaign_touches_ignore_stale_redelivery
+    description: >
+      Incremental run. Member 1 is stored as Attended (modified 2026-04-22).
+      A later extract re-delivers its older Registered version (modified
+      2026-04-11): the stored, newer version must survive, exactly as a
+      full refresh would choose it.
+    model: int_campaign_touches
+    overrides:
+      macros:
+        is_incremental: true
+      vars:
+        touch_lookback_days: 3
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              1 as campaign_member_id,
+              7 as campaign_id,
+              70 as lead_id,
+              'Attended' as member_status,
+              date '2026-04-10' as touch_date,
+              date '2026-04-10' as created_date,
+              date '2026-04-22' as last_modified_date,
+              cast(12 as bigint) as sync_lag_days,
+              date '2026-04-30' as _extract_date
+      - input: ref('stg_campaign_members')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 7, lead_id: 70, member_status: Registered, touch_date: '2026-04-10', created_date: '2026-04-10', last_modified_date: '2026-04-11', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
+    expect:
+      rows:
+        - {campaign_member_id: 1, member_status: Attended, last_modified_date: '2026-04-22', _extract_date: '2026-04-30'}
+
+  - name: opportunity_touches_cut_at_opportunity_creation
+    description: >
+      Default cutoff (opportunity_created). Opp 1 was created 2026-03-10:
+      the touch that day counts, touches after it (during the sales cycle)
+      do not, and days are measured to the created date. Opp 2 is open;
+      its forecast close and the as-of date are irrelevant.
+    model: int_opportunity_touches
+    overrides:
+      vars:
+        as_of_date: '2026-10-24'
+        attribution_cutoff: opportunity_created
+    given:
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, contact_id: 10, amount_usd: 1000, is_closed: true, is_won: true, created_date: '2026-03-10', close_date: '2026-03-31'}
+          - {opportunity_id: 2, contact_id: 20, amount_usd: 2000, is_closed: false, is_won: false, created_date: '2026-10-05', close_date: '2026-12-31'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 100}
+          - {contact_id: 20, lead_id: 200}
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, channel: Email}
+          - {campaign_id: 2, channel: Webinar}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 100, touch_date: '2026-03-01'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 100, touch_date: '2026-03-10'}
+          - {campaign_member_id: 3, campaign_id: 1, lead_id: 100, touch_date: '2026-03-20'}
+          - {campaign_member_id: 4, campaign_id: 1, lead_id: 200, touch_date: '2026-10-01'}
+          - {campaign_member_id: 5, campaign_id: 2, lead_id: 200, touch_date: '2026-10-20'}
+    expect:
+      rows:
+        - {opportunity_id: 1, campaign_member_id: 1, attribution_date: '2026-03-10', touch_rank: 1, total_touches: 2, days_to_attribution_date: 9}
+        - {opportunity_id: 1, campaign_member_id: 2, attribution_date: '2026-03-10', touch_rank: 2, total_touches: 2, days_to_attribution_date: 0}
+        - {opportunity_id: 2, campaign_member_id: 4, attribution_date: '2026-10-05', touch_rank: 1, total_touches: 1, days_to_attribution_date: 4}
+
+  - name: opportunity_touches_respect_attribution_date
+    description: >
+      attribution_cutoff = close ("influence through close"). Closed opp 1 (closed 2026-03-31) keeps touches up to and including its
+      close date and drops a later touch. Open opp 2 has a forecast close of
+      2026-12-31 but is attributed as of 2026-10-24: a touch on the as-of
+      date counts, a touch after it does not, and days are measured to the
+      as-of date, not the forecast. Opp 3 has two touches on the same day,
+      ordered by campaign_member_id. Opp 4 has no touches and is absent.
+    model: int_opportunity_touches
+    overrides:
+      vars:
+        as_of_date: '2026-10-24'
+        attribution_cutoff: close
+    given:
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, contact_id: 10, amount_usd: 1000, is_closed: true, is_won: true, close_date: '2026-03-31'}
+          - {opportunity_id: 2, contact_id: 20, amount_usd: 2000, is_closed: false, is_won: false, close_date: '2026-12-31'}
+          - {opportunity_id: 3, contact_id: 30, amount_usd: 3000, is_closed: true, is_won: false, close_date: '2026-06-30'}
+          - {opportunity_id: 4, contact_id: 40, amount_usd: 4000, is_closed: false, is_won: false, close_date: '2026-12-31'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 100}
+          - {contact_id: 20, lead_id: 200}
+          - {contact_id: 30, lead_id: 300}
+          - {contact_id: 40, lead_id: 400}
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, channel: Email}
+          - {campaign_id: 2, channel: Webinar}
+          - {campaign_id: 3, channel: Events}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 100, touch_date: '2026-03-01'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 100, touch_date: '2026-03-31'}
+          - {campaign_member_id: 3, campaign_id: 3, lead_id: 100, touch_date: '2026-04-05'}
+          - {campaign_member_id: 4, campaign_id: 1, lead_id: 200, touch_date: '2026-10-01'}
+          - {campaign_member_id: 5, campaign_id: 2, lead_id: 200, touch_date: '2026-10-24'}
+          - {campaign_member_id: 6, campaign_id: 3, lead_id: 200, touch_date: '2026-11-15'}
+          - {campaign_member_id: 8, campaign_id: 2, lead_id: 300, touch_date: '2026-06-01'}
+          - {campaign_member_id: 7, campaign_id: 1, lead_id: 300, touch_date: '2026-06-01'}
+    expect:
+      rows:
+        - {opportunity_id: 1, campaign_member_id: 1, attribution_date: '2026-03-31', touch_rank: 1, total_touches: 2, days_to_attribution_date: 30}
+        - {opportunity_id: 1, campaign_member_id: 2, attribution_date: '2026-03-31', touch_rank: 2, total_touches: 2, days_to_attribution_date: 0}
+        - {opportunity_id: 2, campaign_member_id: 4, attribution_date: '2026-10-24', touch_rank: 1, total_touches: 2, days_to_attribution_date: 23}
+        - {opportunity_id: 2, campaign_member_id: 5, attribution_date: '2026-10-24', touch_rank: 2, total_touches: 2, days_to_attribution_date: 0}
+        - {opportunity_id: 3, campaign_member_id: 7, attribution_date: '2026-06-30', touch_rank: 1, total_touches: 2, days_to_attribution_date: 29}
+        - {opportunity_id: 3, campaign_member_id: 8, attribution_date: '2026-06-30', touch_rank: 2, total_touches: 2, days_to_attribution_date: 29}
+
+  - name: opportunity_touches_exclude_channels
+    description: With excluded_channels = ['Email'], the Email touch is dropped and ranks are recomputed.
+    model: int_opportunity_touches
+    overrides:
+      vars:
+        as_of_date: '2026-10-24'
+        excluded_channels: ['Email']
+    given:
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 1, contact_id: 10, amount_usd: 1000, is_closed: true, is_won: true, created_date: '2026-03-31', close_date: '2026-03-31'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 100}
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, channel: Email}
+          - {campaign_id: 2, channel: Webinar}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 100, touch_date: '2026-03-01'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 100, touch_date: '2026-03-10'}
+    expect:
+      rows:
+        - {opportunity_id: 1, campaign_member_id: 2, touch_rank: 1, total_touches: 1}
+
+  - name: lead_journeys_cut_at_conversion_and_skip_young_leads
+    description: >
+      Lead 1 converted on 2026-03-01: its 2026-04-01 touch happened after
+      conversion and is not part of the training path (no leakage). Lead 2
+      never converted: full path, labelled not converted. Lead 3 is only 30
+      days old at the as-of date (< 90): excluded as right-censored. Lead 4
+      has no touches (outbound): no journey.
+    model: int_lead_journeys
+    overrides:
+      vars:
+        as_of_date: '2026-10-24'
+        markov_min_lead_age_days: 90
+    given:
+      - input: ref('stg_leads')
+        rows:
+          - {lead_id: 1, created_date: '2026-01-01'}
+          - {lead_id: 2, created_date: '2026-01-15'}
+          - {lead_id: 3, created_date: '2026-09-24'}
+          - {lead_id: 4, created_date: '2026-01-01'}
+      - input: ref('stg_contacts')
+        rows:
+          - {contact_id: 10, lead_id: 1}
+      - input: ref('stg_opportunities')
+        rows:
+          - {opportunity_id: 100, contact_id: 10, created_date: '2026-03-01'}
+      - input: ref('stg_campaigns')
+        rows:
+          - {campaign_id: 1, channel: Email}
+          - {campaign_id: 2, channel: Webinar}
+          - {campaign_id: 3, channel: Events}
+      - input: ref('int_campaign_touches')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 3, lead_id: 1, touch_date: '2026-01-01'}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 1, touch_date: '2026-02-01'}
+          - {campaign_member_id: 3, campaign_id: 1, lead_id: 1, touch_date: '2026-04-01'}
+          - {campaign_member_id: 4, campaign_id: 1, lead_id: 2, touch_date: '2026-01-15'}
+          - {campaign_member_id: 5, campaign_id: 2, lead_id: 2, touch_date: '2026-02-20'}
+          - {campaign_member_id: 6, campaign_id: 3, lead_id: 3, touch_date: '2026-09-24'}
+    expect:
+      rows:
+        - {lead_id: 1, campaign_path: [3, 2], path_length: 2, is_converted: true}
+        - {lead_id: 2, campaign_path: [1, 2], path_length: 2, is_converted: false}

@@ -1,0 +1,5 @@
+# Linting on top of the runtime requirements.
+-r requirements.txt
+ruff==0.17.8
+sqlfluff==4.6.1
+sqlfluff-templater-dbt==4.6.1

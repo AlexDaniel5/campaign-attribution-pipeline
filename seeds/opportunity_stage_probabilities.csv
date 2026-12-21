@@ -1,0 +1,7 @@
+stage,stage_order,win_probability,is_closed
+Prospecting,1,0.10,false
+Qualification,2,0.20,false
+Proposal,3,0.40,false
+Negotiation,4,0.60,false
+Closed Won,5,1.00,true
+Closed Lost,6,0.00,true

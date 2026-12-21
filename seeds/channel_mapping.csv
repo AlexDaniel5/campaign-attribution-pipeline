@@ -1,0 +1,9 @@
+channel_key,channel,channel_group,is_paid
+email,Email,Owned,false
+paid search,Paid Search,Paid,true
+paid social,Paid Social,Paid,true
+webinar,Webinar,Owned,false
+content syndication,Content Syndication,Paid,true
+organic search,Organic Search,Earned,false
+events,Events,Field,true
+referral,Referral,Partner,false

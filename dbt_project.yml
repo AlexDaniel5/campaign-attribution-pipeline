@@ -1,6 +1,7 @@
 name: 'campaign_attribution'
 version: '1.0.0'
 config-version: 2
+require-dbt-version: [">=1.12.0", "<2.0.0"]
 
 profile: 'campaign_attribution'
 
@@ -16,6 +17,50 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+vars:
+  # Snapshot date of the CRM extract. Open opportunities are attributed
+  # using every touch up to this date (their close date is only a
+  # forecast). Must match AS_OF_DATE in campaign_attribution/profiles.py
+  # for the synthetic data; for a live extract set it to the extract date.
+  as_of_date: '2026-10-24'
+
+  # Which touches an opportunity can credit: those on or before its
+  # created date ('opportunity_created', default: only touches that could
+  # have influenced pipeline creation) or before its close / the as-of date
+  # for open deals ('close', "influence through close").
+  attribution_cutoff: opportunity_created
+
+  # Time-decay: a touch loses half its weight every N days before the
+  # opportunity's attribution date.
+  time_decay_half_life_days: 7
+
+  # W-shaped: share of credit given to EACH of the three anchor touches
+  # (first, middle, last). The remaining 1 - 3 * share is split evenly
+  # across the other touches. Must be in (0, 1/3].
+  w_shaped_anchor_share: 0.3
+
+  # U-shaped: share of credit for EACH of the first and last touches.
+  # The remaining 1 - 2 * share is split across the middle touches.
+  # Must be in (0, 1/2].
+  u_shaped_anchor_share: 0.4
+
+  # Markov model: leads younger than this are left out of training, since
+  # they have not had time to convert (right-censoring).
+  markov_min_lead_age_days: 90
+
+  # Counterfactual scenarios: drop every touch from these channels
+  # (e.g. ['Email']). Empty in normal runs.
+  excluded_channels: []
+
+  # Incremental int_campaign_touches: reprocess extracts delivered within
+  # this many days of the newest extract already processed.
+  touch_lookback_days: 3
+
+  # Analytical outputs.
+  time_decay_sensitivity_half_lives: [1, 3, 7, 14, 30, 60, 120]
+  reallocation_share: 0.2  # share of a bottom-quartile campaign's budget moved
+  budget_response_elasticity: 0.5  # pipeline ~ budget ^ elasticity
+
 models:
   campaign_attribution:
     staging:
@@ -24,6 +69,17 @@ models:
     intermediate:
       +materialized: view
       +schema: intermediate
+      int_opportunity_touches:
+        +materialized: table
     marts:
       +materialized: table
       +schema: marts
+      attribution:
+        # Per-model marts are views over the stacked fct_attribution_credits.
+        +materialized: view
+        fct_attribution_credits:
+          +materialized: table
+
+seeds:
+  campaign_attribution:
+    +schema: seeds
