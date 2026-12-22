@@ -199,6 +199,13 @@ SEGMENT_ECONOMICS: dict[str, tuple[float, tuple[int, int], float]] = {
 }
 
 
+TOUCH_EFFECT_MODES = ("independent", "cumulative", "persistent")
+# Per-touch lift of every channel under lift_profile="uniform": close to the
+# touch-weighted average of the channel profiles (about 0.049), so overall
+# conversion stays comparable.
+UNIFORM_LIFT = 0.05
+
+
 @dataclass(frozen=True)
 class GeneratorConfig:
     """All knobs of the synthetic CRM simulation.
@@ -210,6 +217,11 @@ class GeneratorConfig:
     """
 
     seed: int = 42
+    # Seed of the lead population (journeys, outcomes, CRM syncs); None =
+    # ``seed``. Changing only lead_seed re-draws the prospects for the SAME
+    # campaigns and budgets: the repeated-sampling experiment behind the
+    # bootstrap coverage study (campaign_attribution.calibration).
+    lead_seed: int | None = None
     n_campaigns: int = 30
     n_leads: int = 20_000
     as_of: date = AS_OF_DATE
@@ -240,8 +252,42 @@ class GeneratorConfig:
     #       so causal credit concentrates on late touches.
     #   "cumulative": a stage's touches add up exposure (the same per-touch
     #       terms) and the lead advances once 1 - exp(-exposure) passes a
-    #       per-lead threshold, so every earlier touch contributes.
+    #       per-lead threshold, so every earlier touch contributes; exposure
+    #       starts again from zero after each milestone.
+    #   "persistent": like cumulative, but exposure never resets: every
+    #       touch, however early, keeps counting towards every later stage
+    #       (lasting brand or awareness effects). Stage s is reached once
+    #       1 - exp(-exposure * stage multiplier) passes its threshold.
     touch_effect_mode: str = "independent"
+    # Controlled-experiment knobs (campaign_attribution.experiments). The
+    # defaults leave the simulation exactly as described above.
+    #   lift_profile "channel": per-touch lift from CHANNEL_PROFILES, where
+    #       weak channels (Paid Social, Content Syndication) mostly ACQUIRE
+    #       leads and strong ones (Events, Webinar) mostly NURTURE them, so
+    #       channel strength is correlated with journey position.
+    #   lift_profile "uniform": every channel gets UNIFORM_LIFT (campaigns
+    #       still differ through their own random factor), which removes
+    #       that correlation.
+    lift_profile: str = "channel"
+    # Multiplier on a touch's effect by its position in the lead's journey:
+    # (first touch, touches in between, last touch). Position is fixed by
+    # the full journey (when in the buying cycle the touch happens), so
+    # removing a campaign in the counterfactual does not move the others.
+    position_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    # When a milestone a touch caused is recorded:
+    #   "touch": shortly after that touch (MQL 0-7 days, opportunity 3-21
+    #       days later): a demo request creates the opportunity. The touch
+    #       that tips the lead over is then, by construction, the last touch
+    #       before the opportunity, whatever its position in the journey.
+    #   "journey_end": after the lead's nurture journey ends (sales follow-up
+    #       on its own schedule): whether the lead converts still depends on
+    #       its touches, but every touch precedes the opportunity, so the
+    #       causal touch is no longer marked by being the last one.
+    conversion_timing: str = "touch"
+    # Interaction between channels: a touch is (1 + channel_synergy) times
+    # as effective when the lead has already been reached through a
+    # DIFFERENT channel. Removing that earlier touch removes the boost.
+    channel_synergy: float = 0.0
     # Scales opportunity sales-cycle lengths (SEGMENT_ECONOMICS): 2.0 means
     # deals take twice as long to close, so less revenue is won by as_of.
     sales_cycle_multiplier: float = 1.0
@@ -261,11 +307,26 @@ class GeneratorConfig:
             )
         if self.n_leads < 1:
             raise ValueError(f"n_leads must be positive; got {self.n_leads}")
-        if self.touch_effect_mode not in ("independent", "cumulative"):
+        if self.touch_effect_mode not in TOUCH_EFFECT_MODES:
             raise ValueError(
-                f"touch_effect_mode must be 'independent' or 'cumulative'; "
+                f"touch_effect_mode must be one of {TOUCH_EFFECT_MODES}; "
                 f"got {self.touch_effect_mode!r}"
             )
+        if self.lift_profile not in ("channel", "uniform"):
+            raise ValueError(
+                f"lift_profile must be 'channel' or 'uniform'; got {self.lift_profile!r}"
+            )
+        if len(self.position_weights) != 3 or min(self.position_weights) < 0:
+            raise ValueError(
+                f"position_weights must be three non-negative numbers; got {self.position_weights}"
+            )
+        if self.conversion_timing not in ("touch", "journey_end"):
+            raise ValueError(
+                "conversion_timing must be 'touch' or 'journey_end'; "
+                f"got {self.conversion_timing!r}"
+            )
+        if self.channel_synergy < 0:
+            raise ValueError(f"channel_synergy must be >= 0; got {self.channel_synergy}")
         if self.sales_cycle_multiplier <= 0:
             raise ValueError(
                 f"sales_cycle_multiplier must be positive; got {self.sales_cycle_multiplier}"

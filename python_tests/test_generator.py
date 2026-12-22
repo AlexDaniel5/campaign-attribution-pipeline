@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from campaign_attribution.extract import opportunity_state, render_extract
-from campaign_attribution.generator import generate_all, simulate_world
+from campaign_attribution.generator import generate_all, simulate_world, simulation_tables
 from campaign_attribution.loader import (
     RAW_SCHEMA,
     REJECTED_TABLE,
@@ -54,7 +54,7 @@ def world():
 @pytest.fixture(scope="module")
 def data(world):
     tables = render_extract(world, world.config.as_of)
-    tables["sim_campaign_ground_truth"] = world.ground_truth
+    tables.update(simulation_tables(world))
     return tables
 
 
@@ -449,12 +449,25 @@ def test_config_validation():
         GeneratorConfig(sales_cycle_multiplier=0)
 
 
+def _tables(cfg: GeneratorConfig) -> dict:
+    world = simulate_world(cfg)
+    return {**render_extract(world, cfg.as_of), **simulation_tables(world)}
+
+
 def test_new_knobs_default_to_the_unchanged_world():
     base = GeneratorConfig(n_leads=1500, n_campaigns=12)
     explicit = GeneratorConfig(
         n_leads=1500, n_campaigns=12, touch_effect_mode="independent", sales_cycle_multiplier=1.0
     )
-    assert generate_all(base) == generate_all(explicit)
+    assert _tables(base) == _tables(explicit)
+    # Guard against comparing two identical-but-wrong worlds.
+    assert len(_tables(base)["raw_leads"]) == 1500
+    assert _tables(base) != _tables(GeneratorConfig(n_leads=1500, n_campaigns=12, seed=7))
+
+
+def test_generate_all_refuses_a_config_as_seed():
+    with pytest.raises(TypeError, match="seed must be an int"):
+        generate_all(GeneratorConfig(n_leads=100))
 
 
 def test_cumulative_touch_effects_keep_ground_truth_monotone():

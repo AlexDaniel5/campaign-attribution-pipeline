@@ -31,7 +31,28 @@ simulation's snapshot date. Every delivery goes through the same steps:
                   target/pipeline_runs/.
 
 A process that dies mid-run leaves its checkpoint behind; the next start
-restores it before doing anything else (crash recovery).
+restores it before doing anything else (crash recovery). Checkpoint and
+restore are single transactions, so a process killed while taking or
+restoring a checkpoint leaves either the old or the new state, never a
+mix; a checkpoint whose copies are missing is refused rather than
+half-restored.
+
+Guards against operational mistakes:
+
+  * one process at a time: every run holds an exclusive lock on
+    ``<warehouse>.lock``. Without it a second process (an overlapping cron
+    run) would take the first one's checkpoint for a crash and restore it
+    under the running job. The lock is released by the OS when the process
+    dies, so a crash never leaves the warehouse locked.
+  * no silent gaps in the member feed: a delivery that says which window
+    its feed covers (``Delivery.feed_since``) records it, and every run
+    checks the committed windows for holes. A hole (a day whose file never
+    arrived, or whose delivery failed, was rolled back and was not sent
+    again) is a ``feed_continuity`` warning on every run, in the run
+    summary and in the ops report, until a delivery covering it commits.
+    Processing does not stop (a late file is a normal backfill, see
+    int_campaign_touches), but those member rows cannot go missing
+    unnoticed: no later full-state extract would bring them back.
 
 ``campaign_attribution.scenarios`` drives this module through late,
 duplicate, corrected, out-of-order, backfilled, malformed and failing
@@ -41,6 +62,7 @@ deliveries; ``campaign_attribution.ops_report`` summarises the history.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import logging
@@ -52,6 +74,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
@@ -66,7 +89,7 @@ from campaign_attribution.build_warehouse import (
     configure_logging,
 )
 from campaign_attribution.extract import render_extract
-from campaign_attribution.generator import World, simulate_world
+from campaign_attribution.generator import World, simulate_world, simulation_tables
 from campaign_attribution.loader import (
     APPEND_ONLY_TABLES,
     PRIMARY_KEYS,
@@ -75,6 +98,7 @@ from campaign_attribution.loader import (
     SIMULATION_DDL,
     SIMULATION_SCHEMA,
     TABLE_DDL,
+    LandedFile,
     LoadError,
     LoadResult,
     create_schema,
@@ -112,6 +136,59 @@ class PipelineError(RuntimeError):
     """A pipeline step failed; the message says which and why."""
 
 
+class WarehouseBusyError(PipelineError):
+    """Another pipeline process is working on the same warehouse."""
+
+
+def connect(db_path: Path, wait_s: float = 10.0) -> duckdb.DuckDBPyConnection:
+    """Open the warehouse, waiting up to ``wait_s`` for a reader to let go.
+
+    DuckDB locks the file per process: while a reader (the dashboard, a
+    notebook) holds a connection, this process cannot open it. Readers here
+    hold connections for one query, so a short wait is enough; a reader that
+    keeps the file open longer makes the run fail before it changes anything.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return duckdb.connect(str(db_path))
+        except duckdb.IOException as err:
+            if "lock" not in str(err).lower() or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
+@contextlib.contextmanager
+def warehouse_lock(db_path: Path) -> Iterator[None]:
+    """Hold an exclusive, non-blocking OS lock on ``<db>.lock``.
+
+    An advisory lock on a side file, not on the DuckDB file: dbt and the
+    pipeline open and close their own connections during a run, and
+    another process could otherwise slip in between them. The OS releases
+    the lock when the holder exits, crashed or not.
+    """
+    path = db_path.with_name(db_path.name + ".lock")
+    fh = open(path, "a+")  # noqa: SIM115 - closed in finally, which releases the lock
+    try:
+        try:
+            if os.name == "nt":  # pragma: no cover - exercised on Windows only
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as err:
+            raise WarehouseBusyError(
+                f"another pipeline process is working on {db_path.name} (lock {path.name} is "
+                "held). Runs must not overlap; wait for it to finish or check for a hung job."
+            ) from err
+        yield
+    finally:
+        fh.close()
+
+
 @dataclass
 class Check:
     name: str
@@ -127,13 +204,21 @@ class Delivery:
     default 06:00 on the day after the extract date, like a nightly job.
     ``build`` = False loads without running dbt (an orchestrator outage);
     the next build picks the rows up.
+    ``feed_since``: the member feed holds the rows that became available
+    after this date, up to ``extract_date`` (an incremental export's
+    cursor); None = the whole feed up to ``extract_date`` (an initial load
+    or a full re-export). Used to detect gaps in the feed.
+    ``max_deleted_share``: overrides the loader's truncation guard for a
+    delivery that really deletes many CRM records.
     """
 
     extract_date: date
-    data: dict[str, list[dict[str, Any]]]
+    data: dict[str, list[dict[str, Any]] | LandedFile]
     loaded_at: datetime | None = None
     label: str = "daily"
     build: bool = True
+    feed_since: date | None = None
+    max_deleted_share: float | None = None
 
     def load_time(self) -> datetime:
         return self.loaded_at or datetime.combine(self.extract_date + timedelta(days=1), dtime(6))
@@ -157,6 +242,7 @@ class RunSummary:
     drift: list[dict[str, Any]] = field(default_factory=list)
     rolled_back: bool = False
     error: str | None = None
+    feed_since: date | None = None
 
     @property
     def load_counts(self) -> dict[str, int]:
@@ -331,7 +417,7 @@ def _sample_failing_rows(db_path: Path, failures: list[dict[str, Any]], vars_: s
         r.node.unique_id: getattr(r.node, "relation_name", None)
         for r in list(getattr(res.result, "results", None) or [])
     }
-    con = duckdb.connect(str(db_path))
+    con = connect(db_path)
     try:
         for f in failures:
             rel = relations.get(f["node"])
@@ -375,6 +461,7 @@ _MONITORING_COLUMNS: dict[str, dict[str, str]] = {
         "rolled_back": "BOOLEAN",
         "error": "VARCHAR",
         "metrics_json": "VARCHAR",
+        "feed_since": "DATE",
     },
     "dbt_node_results": {
         "run_id": "VARCHAR",
@@ -447,6 +534,7 @@ def _record(con: duckdb.DuckDBPyConnection, s: RunSummary, started: datetime) ->
         "rolled_back": s.rolled_back,
         "error": s.error,
         "metrics_json": json.dumps(s.metrics),
+        "feed_since": s.feed_since,
     }
     con.execute(f"delete from {MONITORING_SCHEMA}.pipeline_runs where run_id = ?", [s.run_id])
     con.execute(
@@ -499,20 +587,31 @@ def checkpoint(con: duckdb.DuckDBPyConnection, run_id: str) -> None:
             f"run {pending} left a checkpoint behind (it did not finish); restore it "
             "before starting another run (Pipeline does this on start)"
         )
-    con.execute(f"drop schema if exists {CHECKPOINT_SCHEMA} cascade")
-    con.execute(f"create schema {CHECKPOINT_SCHEMA}")
-    con.execute(
-        f"create table {CHECKPOINT_SCHEMA}.meta as select ? as run_id, ? as relation, ? as existed",
-        [run_id, "", False],
-    )
-    con.execute(f"delete from {CHECKPOINT_SCHEMA}.meta")
-    for fqtn in STATEFUL_RELATIONS:
-        existed = _table_exists(con, fqtn)
-        if existed:
-            con.execute(f"create table {_ckpt_name(fqtn)} as select * from {fqtn}")
+    with _transaction(con):  # all or nothing: a half-taken checkpoint never exists
+        con.execute(f"drop schema if exists {CHECKPOINT_SCHEMA} cascade")
+        con.execute(f"create schema {CHECKPOINT_SCHEMA}")
         con.execute(
-            f"insert into {CHECKPOINT_SCHEMA}.meta values (?, ?, ?)", [run_id, fqtn, existed]
+            f"create table {CHECKPOINT_SCHEMA}.meta "
+            "(run_id varchar, relation varchar, existed boolean)"
         )
+        for fqtn in STATEFUL_RELATIONS:
+            existed = _table_exists(con, fqtn)
+            if existed:
+                con.execute(f"create table {_ckpt_name(fqtn)} as select * from {fqtn}")
+            con.execute(
+                f"insert into {CHECKPOINT_SCHEMA}.meta values (?, ?, ?)", [run_id, fqtn, existed]
+            )
+
+
+@contextlib.contextmanager
+def _transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    con.execute("begin transaction")
+    try:
+        yield
+    except BaseException:
+        con.execute("rollback")
+        raise
+    con.execute("commit")
 
 
 def pending_checkpoint(con: duckdb.DuckDBPyConnection) -> str | None:
@@ -524,22 +623,75 @@ def pending_checkpoint(con: duckdb.DuckDBPyConnection) -> str | None:
 
 
 def restore(con: duckdb.DuckDBPyConnection, run_id: str) -> None:
-    """Undo run ``run_id``: restore the checkpoint and delete its feed rows."""
-    for fqtn, existed in con.execute(
+    """Undo run ``run_id``: restore the checkpoint and delete its feed rows.
+
+    Verifies the checkpoint first and changes nothing if it is not intact
+    (a relation missing from it, or a copy that is gone): restoring part
+    of a checkpoint would mix two states. One transaction, so a process
+    killed mid-restore leaves the checkpoint in place for the next start.
+    """
+    entries = con.execute(
         f"select relation, existed from {CHECKPOINT_SCHEMA}.meta where run_id = ?", [run_id]
-    ).fetchall():
-        if existed:
+    ).fetchall()
+    missing = sorted(set(STATEFUL_RELATIONS) - {fqtn for fqtn, _ in entries})
+    missing += [f for f, existed in entries if existed and not _table_exists(con, _ckpt_name(f))]
+    if missing:
+        raise PipelineError(
+            f"the checkpoint of run {run_id} is incomplete ({', '.join(missing)} not saved), so "
+            "it was NOT restored and nothing was changed. The warehouse may hold that run's "
+            f"partial changes: inspect schema {CHECKPOINT_SCHEMA}, then rebuild the warehouse "
+            "or drop the schema to accept the current state."
+        )
+    with _transaction(con):
+        for fqtn, existed in entries:
             if _table_exists(con, fqtn):
                 con.execute(f"drop table {fqtn}")
-            schema = fqtn.split(".")[0]
-            con.execute(f"create schema if not exists {schema}")
-            con.execute(f"create table {fqtn} as select * from {_ckpt_name(fqtn)}")
-        elif _table_exists(con, fqtn):
-            con.execute(f"drop table {fqtn}")
-    for table in (FEED_TABLE, f"{RAW_SCHEMA}.{REJECTED_TABLE}"):
-        if _table_exists(con, table):
-            con.execute(f"delete from {table} where _load_id = ?", [run_id])
-    con.execute(f"drop schema {CHECKPOINT_SCHEMA} cascade")
+            if existed:
+                con.execute(f"create schema if not exists {fqtn.split('.')[0]}")
+                con.execute(f"create table {fqtn} as select * from {_ckpt_name(fqtn)}")
+        for table in (FEED_TABLE, f"{RAW_SCHEMA}.{REJECTED_TABLE}"):
+            if _table_exists(con, table):
+                con.execute(f"delete from {table} where _load_id = ?", [run_id])
+        con.execute(f"drop schema {CHECKPOINT_SCHEMA} cascade")
+
+
+def feed_gaps(
+    con: duckdb.DuckDBPyConnection, pending: tuple[date | None, date] | None = None
+) -> list[tuple[date, date]]:
+    """Holes in the member feed: (first, last) business days that no
+    committed delivery covered, after the first committed delivery.
+
+    A committed delivery covers the days (feed_since, extract_date];
+    feed_since NULL means every day up to extract_date (an initial load, a
+    full re-export, or a run recorded before windows were tracked).
+    ``pending`` adds the window of the run in progress.
+    """
+    windows = con.execute(
+        f"select feed_since, extract_date from {MONITORING_SCHEMA}.pipeline_runs "
+        "where status in ('success', 'warning', 'loaded')"
+    ).fetchall()
+    if pending is not None:
+        windows.append(pending)
+    covered = sorted(
+        (since + timedelta(days=1) if since is not None else date.min, end)
+        for since, end in windows
+    )
+    gaps: list[tuple[date, date]] = []
+    reach: date | None = None
+    for first, last in covered:
+        if reach is not None and first > reach + timedelta(days=1):
+            gaps.append((reach + timedelta(days=1), first - timedelta(days=1)))
+        reach = last if reach is None else max(reach, last)
+    return gaps
+
+
+def describe_gaps(gaps: list[tuple[date, date]]) -> str:
+    days = ", ".join(str(a) if a == b else f"{a} to {b}" for a, b in gaps)
+    return (
+        f"member rows delivered on {days} never reached the warehouse (an extract was not "
+        "delivered, or failed and was rolled back and not sent again). Deliver it: until then "
+        "those touches are missing from every attribution model."
+    )
 
 
 def drop_checkpoint(con: duckdb.DuckDBPyConnection) -> None:
@@ -935,20 +1087,21 @@ class Pipeline:
         self.dbt_select = dbt_select
         self.sample_failures = sample_failures
         _ensure_deps(self.db_path)
-        con = duckdb.connect(str(self.db_path))
-        try:
-            create_schema(con)
-            ensure_monitoring(con)
-            crashed = pending_checkpoint(con)
-        finally:
-            con.close()
-        if crashed:
-            self._recover_crashed(crashed)
+        with warehouse_lock(self.db_path):
+            con = connect(self.db_path)
+            try:
+                create_schema(con)
+                ensure_monitoring(con)
+                crashed = pending_checkpoint(con)
+            finally:
+                con.close()
+            if crashed:
+                self._recover_crashed(crashed)
 
     # -- helpers ------------------------------------------------------------
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(str(self.db_path))
+        return connect(self.db_path)
 
     def _dbt_build(self, as_of: date) -> Any:
         args = [
@@ -1007,7 +1160,8 @@ class Pipeline:
             con.execute(
                 f"update {MONITORING_SCHEMA}.pipeline_runs set status = 'failed', "
                 "rolled_back = true, error = coalesce(error, 'run did not finish; recovered "
-                "from checkpoint on the next start') where run_id = ?",
+                "from checkpoint on the next start; re-deliver the ' || extract_date || "
+                "' extract') where run_id = ?",
                 [run_id],
             )
         finally:
@@ -1017,6 +1171,15 @@ class Pipeline:
     # -- main entry ---------------------------------------------------------
 
     def process(self, delivery: Delivery, *, raise_on_failure: bool = True) -> RunSummary:
+        """Run one delivery end to end (see the module docstring).
+
+        Holds the warehouse lock throughout; raises WarehouseBusyError
+        (recording nothing) if another process holds it.
+        """
+        with warehouse_lock(self.db_path):
+            return self._process(delivery, raise_on_failure)
+
+    def _process(self, delivery: Delivery, raise_on_failure: bool) -> RunSummary:
         s = RunSummary(
             run_id=uuid.uuid4().hex[:12],
             extract_date=delivery.extract_date,
@@ -1034,6 +1197,7 @@ class Pipeline:
         if pending is not None:  # an earlier run in this process died mid-way
             self._recover_crashed(pending)
 
+        s.feed_since = delivery.feed_since
         con = self._connect()
         try:
             _record(con, s, started)  # status 'running' until it finishes
@@ -1104,6 +1268,11 @@ class Pipeline:
                     delivery.extract_date,
                     loaded_at=delivery.load_time(),
                     load_id=s.run_id,
+                    **(
+                        {"max_deleted_share": delivery.max_deleted_share}
+                        if delivery.max_deleted_share is not None
+                        else {}
+                    ),
                 )
             except (LoadError, KeyError) as err:
                 s.failures.append(
@@ -1157,6 +1326,12 @@ class Pipeline:
             previous = _previous_metrics(con, s.run_id)
             s.metrics.update(_metrics(con))
             s.checks = _checks(s.metrics, previous)
+            gaps = feed_gaps(con, (s.feed_since, s.extract_date))
+            s.checks.append(
+                Check("feed_continuity", "warn", describe_gaps(gaps))
+                if gaps
+                else Check("feed_continuity", "pass", "no gaps in the member feed")
+            )
             failed = [c for c in s.checks if c.status == "fail"]
             if failed:
                 s.error = "; ".join(f"{c.name}: {c.detail}" for c in failed)
@@ -1193,6 +1368,10 @@ class Pipeline:
     def reconcile(self) -> dict[str, int]:
         """Full-refresh a copy of the warehouse and compare it with the
         incrementally maintained one. Returns mismatching rows per table."""
+        with warehouse_lock(self.db_path):
+            return self._reconcile()
+
+    def _reconcile(self) -> dict[str, int]:
         con = self._connect()
         try:
             as_of = _current_as_of(con)
@@ -1263,8 +1442,8 @@ def deliveries_for(world: World, dates: list[date], since: date | None = None) -
     for d in sorted(dates):
         data = render_extract(world, d, since=since)
         if d == world.config.as_of:
-            data["sim_campaign_ground_truth"] = world.ground_truth
-        out.append(Delivery(d, data))
+            data.update(simulation_tables(world))
+        out.append(Delivery(d, data, feed_since=since))
         since = d
     return out
 

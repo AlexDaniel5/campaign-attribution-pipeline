@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -23,15 +24,27 @@ import pytest
 pytest.importorskip("streamlit")
 pytest.importorskip("plotly")
 
+import streamlit as st  # noqa: E402
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from campaign_attribution.analysis import main as analysis_main  # noqa: E402
-from campaign_attribution.dashboard_data import MODEL_LABELS, Warehouse  # noqa: E402
+from campaign_attribution.dashboard_data import MODEL_LABELS, TRUTH_LABELS, Warehouse  # noqa: E402
 from campaign_attribution.pipeline import REPO_ROOT, run_dbt_subprocess  # noqa: E402
 from campaign_attribution.whatif import whatif_warehouse  # noqa: E402
 
 pytestmark = pytest.mark.integration
 APP = str(REPO_ROOT / "dashboard" / "app.py")
+
+
+@pytest.fixture(autouse=True)
+def _restore_main_module():
+    """AppTest replaces ``sys.modules["__main__"]`` with the dashboard script
+    and leaves it there. Process pools started later in the same pytest
+    process (the bootstrap, experiments and calibration) re-run ``__main__``
+    in each worker, which would then render the dashboard and crash."""
+    main = sys.modules["__main__"]
+    yield
+    sys.modules["__main__"] = main
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +85,17 @@ def test_queries_reflect_the_marts(warehouse):
     assert not wh.bootstrap_roi().empty
     bias = wh.bias("channel")
     assert set(bias["attribution_model"]) == set(MODEL_LABELS)
+    for basis in TRUTH_LABELS:
+        campaign = wh.accuracy(basis, "campaign")
+        assert set(MODEL_LABELS) <= set(campaign["attribution_model"])
+        assert campaign["error"].between(0, 1).all()
+        if basis != "leave_one_out":
+            journey = wh.accuracy(basis, "journey")
+            assert set(journey["attribution_model"]) == set(MODEL_LABELS)
+            assert list(journey["accuracy_rank"]) == sorted(journey["accuracy_rank"])
+    inc = wh.incrementality()
+    assert 0 < inc["shapley_usd"] <= inc["gated_usd"] <= head["pipeline_usd"]
+    assert 0 <= inc["credited_not_incremental_share"] < 1
 
 
 def test_every_tab_renders_for_every_model(app_env):
@@ -98,6 +122,45 @@ def test_controls_rerender_without_errors(app_env):
     campaigns = at.selectbox(key="campaign").options
     at.selectbox(key="campaign").set_value(campaigns[-1]).run()
     assert not at.exception, [e.value for e in at.exception]
+    for basis in TRUTH_LABELS:
+        at.segmented_control(key="truth_basis").set_value(basis).run()
+        assert not at.exception, (basis, [e.value for e in at.exception])
+        # Each deal's split exists for the Shapley truths only.
+        metrics = ["campaign"] if basis == "leave_one_out" else ["campaign", "journey"]
+        for metric in metrics:
+            at.segmented_control(key="accuracy_metric").set_value(metric).run()
+            assert not at.exception, (basis, metric, [e.value for e in at.exception])
+
+
+def test_a_warehouse_being_written_shows_a_busy_message(app_env, tmp_path):
+    """DuckDB locks the file per process: while a pipeline run writes it, the
+    dashboard must say so, not report a broken warehouse."""
+    ready = tmp_path / "writing"
+    writer = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time, pathlib, duckdb\n"
+            "con = duckdb.connect(sys.argv[1])\n"
+            "pathlib.Path(sys.argv[2]).touch()\n"
+            "time.sleep(120)\n",
+            str(app_env),
+            str(ready),
+        ]
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            assert writer.poll() is None and time.monotonic() < deadline
+            time.sleep(0.1)
+        st.cache_data.clear()  # cached results would be shown without opening the file
+        at = AppTest.from_file(APP, default_timeout=60)
+        at.run()
+        assert not at.exception, [e.value for e in at.exception]
+        assert any("being written by another process" in w.value for w in at.warning)
+    finally:
+        writer.kill()
+        writer.wait()
 
 
 def test_missing_warehouse_shows_an_actionable_error(monkeypatch, tmp_path):

@@ -13,21 +13,38 @@ A real pipeline does not see the world; it sees periodic CRM extracts.
 
 Rendering is a pure function of (world, D, since), so a sequence of
 extracts and a single extract on the final date describe the same world.
+
+``stream_extract`` renders the same rows lead by lead straight into
+landing files (campaign_attribution.loader.LandingWriter) while the
+simulation runs, for one or several extract dates in a single pass, so a
+large world never has to be held in memory: neither its objects nor its
+row dicts. It produces the same tables, row for row and in the same order,
+as render_extract on simulate_world (python_tests/test_streaming.py).
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
-from campaign_attribution.generator import Lead, Opportunity, World
-from campaign_attribution.profiles import OPEN_STAGES
+from campaign_attribution.generator import (
+    Campaign,
+    Lead,
+    MemberVersion,
+    Opportunity,
+    Simulation,
+    World,
+)
+from campaign_attribution.loader import LandedFile, LandingWriter
+from campaign_attribution.profiles import OPEN_STAGES, GeneratorConfig
 
 
-def _campaign_rows(world: World, d: date) -> list[dict[str, Any]]:
+def _campaign_rows(campaigns: list[Campaign], d: date) -> list[dict[str, Any]]:
     rows = []
-    for c in world.campaigns:
+    for c in campaigns:
         if c.created_date > d:
             continue
         revised = c.budget_revised_date is not None and c.budget_revised_date <= d
@@ -93,35 +110,70 @@ def opportunity_state(opp: Opportunity, d: date) -> dict[str, Any]:
     }
 
 
-def _lead_rows(leads: list[Lead], d: date) -> list[dict[str, Any]]:
-    rows = []
-    for lead in leads:
-        if lead.created_date > d:
-            continue
-        is_mql = lead.mql_date is not None and lead.mql_date <= d
-        opp = lead.opportunity
-        converted = opp is not None and opp.created_date <= d
-        status = "Converted" if converted else "MQL" if is_mql else lead.unqualified_status
-        rows.append(
-            {
-                "lead_id": lead.lead_id,
-                "first_name": lead.first_name,
-                "last_name": lead.last_name,
-                "email": lead.email,
-                "company": lead.company,
-                "title": lead.title,
-                "lead_source": lead.lead_source,
-                "company_segment": lead.company_segment,
-                "created_date": lead.created_date,
-                "lead_status": status,
-                "is_mql": is_mql,
-                "mql_date": lead.mql_date if is_mql else None,
-                "is_converted": converted,
-                "converted_date": opp.created_date if converted else None,
-                "converted_contact_id": lead.contact_id if converted else None,
-            }
-        )
-    return rows
+def _lead_row(lead: Lead, d: date) -> dict[str, Any] | None:
+    if lead.created_date > d:
+        return None
+    is_mql = lead.mql_date is not None and lead.mql_date <= d
+    opp = lead.opportunity
+    converted = opp is not None and opp.created_date <= d
+    status = "Converted" if converted else "MQL" if is_mql else lead.unqualified_status
+    return {
+        "lead_id": lead.lead_id,
+        "first_name": lead.first_name,
+        "last_name": lead.last_name,
+        "email": lead.email,
+        "company": lead.company,
+        "title": lead.title,
+        "lead_source": lead.lead_source,
+        "company_segment": lead.company_segment,
+        "created_date": lead.created_date,
+        "lead_status": status,
+        "is_mql": is_mql,
+        "mql_date": lead.mql_date if is_mql else None,
+        "is_converted": converted,
+        "converted_date": opp.created_date if converted else None,
+        "converted_contact_id": lead.contact_id if converted else None,
+    }
+
+
+def _contact_and_opportunity(lead: Lead, d: date) -> tuple[dict, dict] | None:
+    opp = lead.opportunity
+    if opp is None or opp.created_date > d:
+        return None
+    contact = {
+        "contact_id": lead.contact_id,
+        "lead_id": lead.lead_id,
+        "first_name": lead.first_name,
+        "last_name": lead.last_name,
+        "email": lead.email,
+        "company": lead.company,
+        "title": lead.title,
+        "created_date": opp.created_date,
+    }
+    opportunity = {
+        "opportunity_id": opp.opportunity_id,
+        "contact_id": lead.contact_id,
+        "opportunity_name": f"{lead.company} - New Business #{opp.opportunity_id}",
+        "created_date": opp.created_date,
+        **opportunity_state(opp, d),
+    }
+    return contact, opportunity
+
+
+def _member_row(v: MemberVersion) -> dict[str, Any]:
+    return {
+        "campaign_member_id": v.campaign_member_id,
+        "campaign_id": v.campaign_id,
+        "lead_id": v.lead_id,
+        "member_status": v.member_status,
+        "touch_date": v.touch_date,
+        "created_date": v.created_date,
+        "last_modified_date": v.last_modified_date,
+    }
+
+
+def _delivered(v: MemberVersion, d: date, since: date | None) -> bool:
+    return v.available_date <= d and (since is None or v.available_date > since)
 
 
 def render_extract(world: World, d: date, since: date | None = None) -> dict[str, list[dict]]:
@@ -129,50 +181,74 @@ def render_extract(world: World, d: date, since: date | None = None) -> dict[str
     are omitted (they were in an earlier extract)."""
     if d > world.config.as_of:
         raise ValueError(f"extract date {d} is after the simulation as_of {world.config.as_of}")
-    contacts, opportunities = [], []
+    contacts, opportunities, leads = [], [], []
     for lead in world.leads:
-        opp = lead.opportunity
-        if opp is None or opp.created_date > d:
-            continue
-        contacts.append(
-            {
-                "contact_id": lead.contact_id,
-                "lead_id": lead.lead_id,
-                "first_name": lead.first_name,
-                "last_name": lead.last_name,
-                "email": lead.email,
-                "company": lead.company,
-                "title": lead.title,
-                "created_date": opp.created_date,
-            }
-        )
-        opportunities.append(
-            {
-                "opportunity_id": opp.opportunity_id,
-                "contact_id": lead.contact_id,
-                "opportunity_name": f"{lead.company} - New Business #{opp.opportunity_id}",
-                "created_date": opp.created_date,
-                **opportunity_state(opp, d),
-            }
-        )
-
-    members = [
-        {
-            "campaign_member_id": v.campaign_member_id,
-            "campaign_id": v.campaign_id,
-            "lead_id": v.lead_id,
-            "member_status": v.member_status,
-            "touch_date": v.touch_date,
-            "created_date": v.created_date,
-            "last_modified_date": v.last_modified_date,
-        }
-        for v in world.member_versions
-        if v.available_date <= d and (since is None or v.available_date > since)
-    ]
+        if (row := _lead_row(lead, d)) is not None:
+            leads.append(row)
+        if (pair := _contact_and_opportunity(lead, d)) is not None:
+            contacts.append(pair[0])
+            opportunities.append(pair[1])
     return {
-        "raw_campaigns": _campaign_rows(world, d),
-        "raw_leads": _lead_rows(world.leads, d),
+        "raw_campaigns": _campaign_rows(world.campaigns, d),
+        "raw_leads": leads,
         "raw_contacts": contacts,
-        "raw_campaign_members": members,
+        "raw_campaign_members": [
+            _member_row(v) for v in world.member_versions if _delivered(v, d, since)
+        ],
         "raw_opportunities": opportunities,
     }
+
+
+def stream_extract(
+    cfg: GeneratorConfig,
+    extracts: Sequence[tuple[date, date | None]],
+    directory: Path,
+) -> tuple[list[dict[str, list[dict[str, Any]] | LandedFile]], dict[str, float]]:
+    """Simulate ``cfg`` and write the extracts ``(d, since)`` as landing files.
+
+    One pass over the simulation; nothing is kept per lead. Returns, per
+    extract, the table -> LandedFile mapping ``load_extract`` accepts (raw
+    campaigns as a list: there are few), with the simulation's ground-truth
+    tables added to the extract dated ``cfg.as_of``; and the simulation's
+    position diagnostics. Equivalent to render_extract(simulate_world(cfg), d,
+    since) for every extract.
+    """
+    for d, _ in extracts:
+        if d > cfg.as_of:
+            raise ValueError(f"extract date {d} is after the simulation as_of {cfg.as_of}")
+    sim = Simulation(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    tables = ("raw_leads", "raw_contacts", "raw_campaign_members", "raw_opportunities")
+    writers = [
+        {t: LandingWriter(directory / f"{k}_{t}.csv", t) for t in tables}
+        for k in range(len(extracts))
+    ]
+    try:
+        for lead, versions in sim.leads():
+            for (d, since), w in zip(extracts, writers, strict=True):
+                if (row := _lead_row(lead, d)) is not None:
+                    w["raw_leads"].write(row)
+                if (pair := _contact_and_opportunity(lead, d)) is not None:
+                    w["raw_contacts"].write(pair[0])
+                    w["raw_opportunities"].write(pair[1])
+                for v in versions:
+                    if _delivered(v, d, since):
+                        w["raw_campaign_members"].write(_member_row(v))
+    finally:
+        for w in writers:
+            for writer in w.values():
+                writer.close()
+    out: list[dict[str, list[dict[str, Any]] | LandedFile]] = []
+    for (d, _), w in zip(extracts, writers, strict=True):
+        data: dict[str, list[dict[str, Any]] | LandedFile] = {
+            "raw_campaigns": _campaign_rows(sim.campaigns, d),
+            "raw_leads": w["raw_leads"].landed,
+            "raw_contacts": w["raw_contacts"].landed,
+            "raw_campaign_members": w["raw_campaign_members"].landed,
+            "raw_opportunities": w["raw_opportunities"].landed,
+        }
+        if d == cfg.as_of:
+            data["sim_campaign_ground_truth"] = sim.ground_truth()
+            data["sim_opportunity_truth"] = sim.opportunity_truth
+        out.append(data)
+    return out, dict(sim.diagnostics)

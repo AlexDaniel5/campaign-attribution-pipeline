@@ -66,3 +66,14 @@ def test_sweeps_are_relative_to_the_base_world():
     s = dict(sweeps(base)["conversion_strength"])
     assert s["x2"]["mql_multiplier"] == 8.0
     assert dict(sweeps(base)["sales_cycle"])["x0.5"]["sales_cycle_multiplier"] == 0.75
+
+
+def test_holm_adjustment():
+    from campaign_attribution.analysis import holm_adjust
+
+    # Textbook example: sorted p 0.01, 0.02, 0.03, 0.04 with m = 4 ->
+    # 0.04, 0.06, 0.06 (monotone), 0.06.
+    adjusted = holm_adjust([0.03, 0.01, 0.04, 0.02])
+    assert adjusted == pytest.approx([0.06, 0.04, 0.06, 0.06])
+    assert holm_adjust([0.5, float("nan")])[0] == pytest.approx(0.5)
+    assert all(p <= 1.0 for p in holm_adjust([0.9, 0.8, 0.7]))

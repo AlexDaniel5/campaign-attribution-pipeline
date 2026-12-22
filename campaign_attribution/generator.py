@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import math
 import random
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from itertools import accumulate
@@ -51,8 +53,10 @@ from campaign_attribution.profiles import (
     CHANNEL_PROFILES,
     OPEN_STAGES,
     SEGMENT_ECONOMICS,
+    UNIFORM_LIFT,
     GeneratorConfig,
 )
+from campaign_attribution.shapley import shapley_values
 
 __all__ = [
     "AS_OF_DATE",
@@ -91,6 +95,14 @@ def _rng(seed: int, kind: str, key: int) -> random.Random:
     # String seeds are hashed with SHA-512 by random.Random, so this is
     # deterministic across processes and platforms (unlike hash()).
     return random.Random(f"{seed}:{kind}:{key}")
+
+
+def _lead_seed(cfg: GeneratorConfig) -> int:
+    return cfg.seed if cfg.lead_seed is None else cfg.lead_seed
+
+
+def _email(first: str, last: str, lead_id: int, company: str) -> str:
+    return f"{first.lower()}.{last.lower()}{lead_id}@{company.lower().replace(' ', '')}.example"
 
 
 def _days(n: float) -> timedelta:
@@ -184,6 +196,12 @@ class World:
     leads: list[Lead]
     member_versions: list[MemberVersion]
     ground_truth: list[dict[str, Any]]
+    # Per converted lead: the exact Shapley split of its incremental
+    # pipeline among the campaigns that touched it (the journey-level truth).
+    opportunity_truth: list[dict[str, Any]] = field(default_factory=list)
+    # True incremental pipeline (LOO and Shapley) summed by the position of
+    # the campaign in the converted lead's journey (see _positions).
+    diagnostics: dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +255,8 @@ def _build_campaigns(cfg: GeneratorConfig) -> list[Campaign]:
                 revised_budget_usd=revised_budget,
                 budget_revised_date=revised_date,
                 # Campaign-level heterogeneity: some campaigns flop, some shine.
-                lift=prof.lift * rng.lognormvariate(0.0, 0.5),
+                lift=(UNIFORM_LIFT if cfg.lift_profile == "uniform" else prof.lift)
+                * rng.lognormvariate(0.0, 0.5),
                 volume=rng.lognormvariate(0.0, 0.6),
             )
         )
@@ -366,6 +385,30 @@ def _journey(cfg: GeneratorConfig, index: _CampaignIndex, rng: random.Random) ->
     return touches
 
 
+def _touch_weight(
+    cfg: GeneratorConfig,
+    position: int,
+    last: int,
+    channel: str | None,
+    seen_channels: set[str],
+) -> float:
+    """How effective a touch is, relative to its campaign's lift.
+
+    ``position`` is the touch's index in the FULL journey, removed touches
+    included: a counterfactual removes a campaign, it does not make the next
+    touch the first one. Channel synergy applies once the lead has been
+    reached through another channel; ``seen_channels`` is updated.
+    """
+    first_w, middle_w, last_w = cfg.position_weights
+    weight = first_w if position == 0 else last_w if position == last else middle_w
+    if cfg.channel_synergy:
+        assert channel is not None, "channel_synergy needs the campaigns' channels"
+        if seen_channels - {channel}:
+            weight *= 1.0 + cfg.channel_synergy
+        seen_channels.add(channel)
+    return weight
+
+
 def _milestones(
     cfg: GeneratorConfig,
     lead_created: date,
@@ -374,42 +417,70 @@ def _milestones(
     draws: _Draws,
     lifts: dict[int, float],
     outbound: bool,
-    excluded_campaign: int | None = None,
+    excluded: frozenset[int] = frozenset(),
+    channels: dict[int, str] | None = None,
 ) -> tuple[date | None, date | None]:
     """Replay the lead's funnel progression; return (mql_date, opp_date).
 
-    ``excluded_campaign`` removes that campaign's touches (the
-    counterfactual). Milestones dated after the snapshot have not happened.
+    ``excluded`` removes those campaigns' touches (the counterfactual).
+    ``channels`` (campaign -> channel) is needed when cfg.channel_synergy is
+    set. Milestones dated after the snapshot have not happened.
+
+    The hot loop of the simulation: it runs once per lead, once per
+    counterfactual and once per Shapley coalition, so it avoids per-touch
+    function calls when every touch weighs the same.
     """
     stage = 0
-    mql_date = opp_date = None
+    mql_date: date | None = None
+    opp_date: date | None = None
     # Sales follow-up is anchored on the whole journey, so it does not move
     # when a campaign is removed in the counterfactual.
     journey_end = touches[-1].touch_date if touches else lead_created
     fit_factor = 0.5 + fit
-    cumulative = cfg.touch_effect_mode == "cumulative"
+    mode = cfg.touch_effect_mode
+    weighted = cfg.position_weights != (1.0, 1.0, 1.0) or cfg.channel_synergy > 0
+    seen_channels: set[str] = set()
     exposure = 0.0
+    last = len(touches) - 1
+    at_journey_end = cfg.conversion_timing == "journey_end"
     for i, touch in enumerate(touches):
-        if touch.campaign_id == excluded_campaign:
+        if touch.campaign_id in excluded:
             continue
         if stage >= 2:
             break
+        anchor = journey_end if at_journey_end else touch.touch_date
+        effect = lifts[touch.campaign_id] * fit_factor
+        if weighted:
+            channel = channels[touch.campaign_id] if channels is not None else None
+            effect *= _touch_weight(cfg, i, last, channel, seen_channels)
+        if mode == "persistent":
+            # Stage-independent exposure; each stage has its own threshold
+            # and both may be passed on the same touch.
+            exposure += effect
+            while stage < 2:
+                mult = cfg.mql_multiplier if stage == 0 else cfg.opportunity_multiplier
+                if draws.touch_u[0][stage] >= 1.0 - math.exp(-exposure * mult):
+                    break
+                if stage == 0:
+                    mql_date = anchor + _days(draws.mql_lag)
+                else:
+                    opp_date = max(anchor, mql_date) + _days(draws.opp_lag)
+                stage += 1
+            continue
         mult = cfg.mql_multiplier if stage == 0 else cfg.opportunity_multiplier
-        if cumulative:
+        if mode == "cumulative":
             # One threshold per lead and stage (the first touch's draws, so
             # it is the same in every counterfactual): removing any touch
             # lowers later exposure, so milestones only move later.
-            exposure += lifts[touch.campaign_id] * fit_factor * mult
+            exposure += effect * mult
             fired = draws.touch_u[0][stage] < 1.0 - math.exp(-exposure)
         else:
-            fired = draws.touch_u[i][stage] < min(
-                0.95, lifts[touch.campaign_id] * fit_factor * mult
-            )
+            fired = draws.touch_u[i][stage] < min(0.95, effect * mult)
         if fired:
             if stage == 0:
-                mql_date = touch.touch_date + _days(draws.mql_lag)
+                mql_date = anchor + _days(draws.mql_lag)
             else:
-                opp_date = max(touch.touch_date, mql_date) + _days(draws.opp_lag)
+                opp_date = max(anchor, mql_date) + _days(draws.opp_lag)
             stage += 1
             exposure = 0.0
 
@@ -481,156 +552,293 @@ def _opportunity_value(
 
 
 def simulate_world(cfg: GeneratorConfig | None = None) -> World:
-    """Run the full simulation for ``cfg`` and return the world."""
-    cfg = cfg or GeneratorConfig()
-    campaigns = _build_campaigns(cfg)
-    index = _CampaignIndex(cfg, campaigns)
-    lifts = {c.campaign_id: c.lift for c in campaigns}
-    truth = {
-        c.campaign_id: {"opportunities": 0.0, "pipeline": 0.0, "won": 0.0, "touched_leads": 0}
-        for c in campaigns
-    }
+    """Run the full simulation for ``cfg`` and return the world (in memory).
 
+    For large single-snapshot builds, ``Simulation.leads()`` yields the same
+    leads one at a time instead (campaign_attribution.extract.stream_extract),
+    so the world never has to fit in memory.
+    """
+    sim = Simulation(cfg or GeneratorConfig())
     leads: list[Lead] = []
-    opp_id = contact_id = member_id = 0
-    for lid in range(1, cfg.n_leads + 1):
-        rng = _rng(cfg.seed, "lead", lid)
-        first, last = rng.choice(_FIRST_NAMES), rng.choice(_LAST_NAMES)
-        company = f"{rng.choice(_COMPANY_PREFIX)} {rng.choice(_COMPANY_SUFFIX)}"
-        outbound = rng.random() < cfg.outbound_lead_share
-
-        if outbound:
-            touches: list[Touch] = []
-            created = cfg.as_of - _days(rng.randint(1, cfg.history_days))
-            lead_source: str | None = "Cold Outreach"
-            enterprise_bias = 0.1
-        else:
-            touches = _journey(cfg, index, rng)
-            created = touches[0].touch_date
-            first_channel = campaigns[touches[0].campaign_id - 1].channel
-            lead_source = CHANNEL_PROFILES[first_channel].lead_source
-            enterprise_bias = CHANNEL_PROFILES[first_channel].enterprise_bias
-        if rng.random() < cfg.missing_lead_source_rate:
-            lead_source = None
-
-        p_ent = 0.08 + enterprise_bias
-        segment = rng.choices(
-            ["SMB", "Mid-Market", "Enterprise"], weights=[1 - p_ent - 0.3, 0.3, p_ent]
-        )[0]
-        fit = rng.betavariate(2, 4)
-        if lead_source == "Referral":
-            fit = min(1.0, fit + 0.15)
-
-        # Tracking loss: the touch happened (and influenced the lead) but
-        # the CRM never recorded it. The first touch created the lead, so
-        # it is always recorded.
-        for touch in touches[1:]:
-            touch.recorded = rng.random() >= cfg.tracking_loss_rate
-
-        draws = _draws(rng, len(touches))
-        mql_date, opp_date = _milestones(cfg, created, fit, touches, draws, lifts, outbound)
-
-        lead = Lead(
-            lead_id=lid,
-            first_name=first,
-            last_name=last,
-            email=f"{first.lower()}.{last.lower()}{lid}@{company.lower().replace(' ', '')}.example",
-            company=company,
-            title=rng.choice(_TITLES),
-            lead_source=lead_source,
-            company_segment=segment,
-            created_date=created,
-            fit=fit,
-            unqualified_status=rng.choice(_UNQUALIFIED_STATUSES),
-            touches=touches,
-            mql_date=mql_date,
-        )
-        if opp_date is not None:
-            opp_id += 1
-            contact_id += 1
-            lead.opportunity = _opportunity(
-                opp_id, opp_date, segment, fit, draws, cfg.sales_cycle_multiplier
-            )
-            lead.contact_id = contact_id
-
-        # Ground truth: replay without each touched campaign.
-        actual = _opportunity_value(cfg, opp_date, segment, fit, draws)
-        for cid in {t.campaign_id for t in touches}:
-            _, cf_opp = _milestones(cfg, created, fit, touches, draws, lifts, outbound, cid)
-            cf = _opportunity_value(cfg, cf_opp, segment, fit, draws)
-            row = truth[cid]
-            row["opportunities"] += actual[0] - cf[0]
-            row["pipeline"] += actual[1] - cf[1]
-            row["won"] += actual[2] - cf[2]
-            row["touched_leads"] += 1
-
-        for touch in touches:
-            if touch.recorded:
-                member_id += 1
-                touch.campaign_member_id = member_id
+    members: list[MemberVersion] = []
+    for lead, versions in sim.leads():
         leads.append(lead)
+        members.extend(versions)
+    return World(
+        sim.config,
+        sim.campaigns,
+        leads,
+        members,
+        sim.ground_truth(),
+        sim.opportunity_truth,
+        dict(sim.diagnostics),
+    )
 
-    members = _member_versions(cfg, campaigns, leads)
-    ground_truth = [
-        {
-            "campaign_id": cid,
-            "true_lift": lifts[cid],
-            "touched_leads": row["touched_leads"],
-            "true_incremental_opportunities": row["opportunities"],
-            "true_incremental_pipeline_usd": row["pipeline"],
-            "true_incremental_won_revenue_usd": row["won"],
+
+class Simulation:
+    """The simulation of one world, run lead by lead.
+
+    ``leads()`` yields every lead with its CRM member versions, in lead id
+    order, and accumulates the ground truth as it goes; ``ground_truth()``,
+    ``opportunity_truth`` and ``diagnostics`` are complete once it is
+    exhausted. Each lead depends only on (seed, lead id) and the campaigns,
+    so streaming yields exactly what simulate_world holds in memory.
+    """
+
+    def __init__(self, cfg: GeneratorConfig) -> None:
+        self.config = cfg
+        self.campaigns = _build_campaigns(cfg)
+        self._index = _CampaignIndex(cfg, self.campaigns)
+        self._lifts = {c.campaign_id: c.lift for c in self.campaigns}
+        self._channels = {c.campaign_id: c.channel for c in self.campaigns}
+        self._truth = {
+            c.campaign_id: {
+                "opportunities": 0.0,
+                "pipeline": 0.0,
+                "won": 0.0,
+                "touched_leads": 0,
+                "shapley": 0.0,
+                "shapley_gated": 0.0,
+            }
+            for c in self.campaigns
         }
-        for cid, row in truth.items()
-    ]
-    return World(cfg, campaigns, leads, members, ground_truth)
+        self.diagnostics: dict[str, float] = defaultdict(float)
+        self.opportunity_truth: list[dict[str, Any]] = []
+        self._done = False
+
+    def leads(self) -> Iterator[tuple[Lead, list[MemberVersion]]]:
+        if self._done:
+            raise RuntimeError("a Simulation can be iterated once")
+        cfg, campaigns, index = self.config, self.campaigns, self._index
+        lifts, channels, truth = self._lifts, self._channels, self._truth
+        diagnostics, opportunity_truth = self.diagnostics, self.opportunity_truth
+        opp_id = contact_id = member_id = 0
+        for lid in range(1, cfg.n_leads + 1):
+            rng = _rng(_lead_seed(cfg), "lead", lid)
+            first, last = rng.choice(_FIRST_NAMES), rng.choice(_LAST_NAMES)
+            company = f"{rng.choice(_COMPANY_PREFIX)} {rng.choice(_COMPANY_SUFFIX)}"
+            outbound = rng.random() < cfg.outbound_lead_share
+
+            if outbound:
+                touches: list[Touch] = []
+                created = cfg.as_of - _days(rng.randint(1, cfg.history_days))
+                lead_source: str | None = "Cold Outreach"
+                enterprise_bias = 0.1
+            else:
+                touches = _journey(cfg, index, rng)
+                created = touches[0].touch_date
+                first_channel = campaigns[touches[0].campaign_id - 1].channel
+                lead_source = CHANNEL_PROFILES[first_channel].lead_source
+                enterprise_bias = CHANNEL_PROFILES[first_channel].enterprise_bias
+            if rng.random() < cfg.missing_lead_source_rate:
+                lead_source = None
+
+            p_ent = 0.08 + enterprise_bias
+            segment = rng.choices(
+                ["SMB", "Mid-Market", "Enterprise"], weights=[1 - p_ent - 0.3, 0.3, p_ent]
+            )[0]
+            fit = rng.betavariate(2, 4)
+            if lead_source == "Referral":
+                fit = min(1.0, fit + 0.15)
+
+            # Tracking loss: the touch happened (and influenced the lead) but
+            # the CRM never recorded it. The first touch created the lead, so
+            # it is always recorded.
+            for touch in touches[1:]:
+                touch.recorded = rng.random() >= cfg.tracking_loss_rate
+
+            draws = _draws(rng, len(touches))
+            mql_date, opp_date = _milestones(
+                cfg, created, fit, touches, draws, lifts, outbound, channels=channels
+            )
+
+            lead = Lead(
+                lead_id=lid,
+                first_name=first,
+                last_name=last,
+                email=_email(first, last, lid, company),
+                company=company,
+                title=rng.choice(_TITLES),
+                lead_source=lead_source,
+                company_segment=segment,
+                created_date=created,
+                fit=fit,
+                unqualified_status=rng.choice(_UNQUALIFIED_STATUSES),
+                touches=touches,
+                mql_date=mql_date,
+            )
+            if opp_date is not None:
+                opp_id += 1
+                contact_id += 1
+                lead.opportunity = _opportunity(
+                    opp_id, opp_date, segment, fit, draws, cfg.sales_cycle_multiplier
+                )
+                lead.contact_id = contact_id
+
+            # Ground truth: replay without each touched campaign.
+            actual = _opportunity_value(cfg, opp_date, segment, fit, draws)
+            for cid in {t.campaign_id for t in touches}:
+                _, cf_opp = _milestones(
+                    cfg, created, fit, touches, draws, lifts, outbound, frozenset({cid}), channels
+                )
+                cf = _opportunity_value(cfg, cf_opp, segment, fit, draws)
+                row = truth[cid]
+                row["opportunities"] += actual[0] - cf[0]
+                row["pipeline"] += actual[1] - cf[1]
+                row["won"] += actual[2] - cf[2]
+                row["touched_leads"] += 1
+            if actual[0] and touches:
+                # Shapley split of the same replays (campaign_attribution.shapley).
+                # Without an opportunity every coalition is worth 0 (outcomes are
+                # monotone in the touch set), so only converted leads need it.
+                players = list(dict.fromkeys(t.campaign_id for t in touches))
+                value = _coalition_value(
+                    cfg, created, fit, touches, draws, lifts, outbound, channels, segment
+                )
+                acquisition = touches[0].campaign_id
+                shares = shapley_values(players, value)
+                # Variant: without its acquisition campaign the lead never enters
+                # the CRM, so no later touch or sales follow-up happens either.
+                gated = shapley_values(players, _gated(value, acquisition))
+                for cid in players:
+                    truth[cid]["shapley"] += shares[cid]
+                    truth[cid]["shapley_gated"] += gated[cid]
+                    assert lead.opportunity is not None
+                    opportunity_truth.append(
+                        {
+                            "opportunity_id": lead.opportunity.opportunity_id,
+                            "campaign_id": cid,
+                            "shapley_pipeline_usd": shares[cid],
+                            "shapley_pipeline_acquisition_gated_usd": gated[cid],
+                        }
+                    )
+                assert opp_date is not None
+                for cid, position in _positions(touches, opp_date).items():
+                    diagnostics[f"loo_{position}"] += actual[1] - value(frozenset(players) - {cid})
+                    diagnostics[f"shapley_{position}"] += shares[cid]
+
+            for touch in touches:
+                if touch.recorded:
+                    member_id += 1
+                    touch.campaign_member_id = member_id
+            yield lead, _lead_member_versions(cfg, campaigns, lead)
+
+        self._done = True
+
+    def ground_truth(self) -> list[dict[str, Any]]:
+        if not self._done:
+            raise RuntimeError("iterate leads() to the end before reading the ground truth")
+        return [
+            {
+                "campaign_id": cid,
+                "true_lift": self._lifts[cid],
+                "touched_leads": row["touched_leads"],
+                "true_incremental_opportunities": row["opportunities"],
+                "true_incremental_pipeline_usd": row["pipeline"],
+                "true_incremental_won_revenue_usd": row["won"],
+                "shapley_pipeline_usd": row["shapley"],
+                "shapley_pipeline_acquisition_gated_usd": row["shapley_gated"],
+            }
+            for cid, row in self._truth.items()
+        ]
 
 
-def _member_versions(
-    cfg: GeneratorConfig, campaigns: list[Campaign], leads: list[Lead]
+def _coalition_value(
+    cfg: GeneratorConfig,
+    created: date,
+    fit: float,
+    touches: list[Touch],
+    draws: _Draws,
+    lifts: dict[int, float],
+    outbound: bool,
+    channels: dict[int, str],
+    segment: str,
+) -> Callable[[frozenset[int]], float]:
+    """v(S): the lead's pipeline had only the campaigns in S run (memoised)."""
+    everyone = frozenset(t.campaign_id for t in touches)
+    worth: dict[frozenset[int], float] = {}
+
+    def value(kept: frozenset[int]) -> float:
+        if kept not in worth:
+            _, opp = _milestones(
+                cfg, created, fit, touches, draws, lifts, outbound, everyone - kept, channels
+            )
+            worth[kept] = _opportunity_value(cfg, opp, segment, fit, draws)[1]
+        return worth[kept]
+
+    return value
+
+
+def _gated(
+    value: Callable[[frozenset[int]], float], acquisition: int
+) -> Callable[[frozenset[int]], float]:
+    """The same game, but worthless without the acquisition campaign."""
+    return lambda kept: value(kept) if acquisition in kept else 0.0
+
+
+def _positions(touches: list[Touch], opp_date: date) -> dict[int, str]:
+    """Where each campaign first touched the lead, relative to the touches
+    that precede the opportunity: first, middle, last (closest to it),
+    only (the sole touch before it) or after (cannot have caused it)."""
+    before = [t for t in touches if t.touch_date <= opp_date]
+    out: dict[int, str] = {}
+    for k, t in enumerate(touches):
+        if t.campaign_id in out:
+            continue
+        if t.touch_date > opp_date:
+            out[t.campaign_id] = "after"
+        elif len(before) == 1:
+            out[t.campaign_id] = "only"
+        else:
+            out[t.campaign_id] = "first" if k == 0 else "last" if k == len(before) - 1 else "middle"
+    return out
+
+
+def _lead_member_versions(
+    cfg: GeneratorConfig, campaigns: list[Campaign], lead: Lead
 ) -> list[MemberVersion]:
-    """CRM deliveries of campaign_member rows: late syncs, status updates
-    and duplicate re-deliveries."""
+    """CRM deliveries of one lead's campaign_member rows: late syncs, status
+    updates and duplicate re-deliveries."""
     versions: list[MemberVersion] = []
-    for lead in leads:
-        for touch in lead.touches:
-            if not touch.recorded:
-                continue
-            mid = touch.campaign_member_id
-            rng = _rng(cfg.seed, "member", mid)
-            prof = CHANNEL_PROFILES[campaigns[touch.campaign_id - 1].channel]
-            lag = rng.randint(7, 45) if rng.random() < cfg.late_arrival_rate else rng.randint(0, 2)
-            created = touch.touch_date + _days(lag)
-            first = MemberVersion(
+    for touch in lead.touches:
+        if not touch.recorded:
+            continue
+        mid = touch.campaign_member_id
+        rng = _rng(_lead_seed(cfg), "member", mid)
+        prof = CHANNEL_PROFILES[campaigns[touch.campaign_id - 1].channel]
+        lag = rng.randint(7, 45) if rng.random() < cfg.late_arrival_rate else rng.randint(0, 2)
+        created = touch.touch_date + _days(lag)
+        first = MemberVersion(
+            mid,
+            touch.campaign_id,
+            lead.lead_id,
+            prof.member_status,
+            touch.touch_date,
+            created,
+            created,
+            created,
+        )
+        versions.append(first)
+        latest = first
+        if prof.upgrades_to and rng.random() < 0.6:
+            modified = created + _days(rng.randint(1, 14))
+            latest = MemberVersion(
                 mid,
                 touch.campaign_id,
                 lead.lead_id,
-                prof.member_status,
+                prof.upgrades_to,
                 touch.touch_date,
                 created,
-                created,
-                created,
+                modified,
+                modified,
             )
-            versions.append(first)
-            latest = first
-            if prof.upgrades_to and rng.random() < 0.6:
-                modified = created + _days(rng.randint(1, 14))
-                latest = MemberVersion(
-                    mid,
-                    touch.campaign_id,
-                    lead.lead_id,
-                    prof.upgrades_to,
-                    touch.touch_date,
-                    created,
-                    modified,
-                    modified,
-                )
-                versions.append(latest)
-            if rng.random() < cfg.duplicate_delivery_rate:
-                # Identical content delivered again by a later sync.
-                resend = replace(
-                    latest, available_date=latest.available_date + _days(rng.randint(1, 30))
-                )
-                versions.append(resend)
+            versions.append(latest)
+        if rng.random() < cfg.duplicate_delivery_rate:
+            # Identical content delivered again by a later sync.
+            resend = replace(
+                latest, available_date=latest.available_date + _days(rng.randint(1, 30))
+            )
+            versions.append(resend)
     return versions
 
 
@@ -649,10 +857,21 @@ def generate_all(
     """
     from campaign_attribution.extract import render_extract
 
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        # A GeneratorConfig passed here would silently become a seed.
+        raise TypeError(f"seed must be an int; got {type(seed).__name__} (use simulate_world)")
     cfg = GeneratorConfig(
         seed=seed, n_campaigns=n_campaigns, n_leads=n_leads, as_of=as_of, **overrides
     )
     world = simulate_world(cfg)
     tables = render_extract(world, as_of)
-    tables["sim_campaign_ground_truth"] = world.ground_truth
+    tables.update(simulation_tables(world))
     return tables
+
+
+def simulation_tables(world: World) -> dict[str, list[dict[str, Any]]]:
+    """The simulation-only ground-truth tables (never part of a CRM extract)."""
+    return {
+        "sim_campaign_ground_truth": world.ground_truth,
+        "sim_opportunity_truth": world.opportunity_truth,
+    }

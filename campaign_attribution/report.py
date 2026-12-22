@@ -23,6 +23,7 @@ from pathlib import Path
 
 import duckdb
 
+from campaign_attribution.analysis import MIN_DEALS_FOR_INTERVAL
 from campaign_attribution.build_warehouse import configure_logging
 from campaign_attribution.pipeline import REPO_ROOT
 
@@ -518,6 +519,14 @@ def section_channels(con) -> str:
     )
 
 
+def _deals(r: dict) -> str:
+    """Credited deals behind an interval; * when too few for it to be trusted."""
+    n = r.get("credited_opportunities")
+    if n is None:
+        return "-"
+    return f"{n}*" if n < MIN_DEALS_FOR_INTERVAL else str(n)
+
+
 def section_bootstrap(con) -> str:
     if not _exists(con, "analysis", "bootstrap_campaign_shares"):
         return ""
@@ -541,13 +550,13 @@ def section_bootstrap(con) -> str:
                     r["share_p05"],
                     r["share_p95"],
                     f"rank {r['pipeline_rank']} (90%: {r['rank_p05']}–{r['rank_p95']}), "
-                    f"P(top 5) {pct(r['prob_top5'], 0)}",
+                    f"P(top 5) {pct(r['prob_top5'], 0)}, {_deals(r)}",
                 )
                 for r in top
             ]
         )
         table = _table(
-            ["Campaign", "Share", "90% interval", "Rank", "Rank 90% interval", "P(top 5)"],
+            ["Campaign", "Share", "90% interval", "Rank", "Rank 90% interval", "P(top 5)", "Deals"],
             [
                 [
                     esc(r["campaign_name"]),
@@ -556,6 +565,7 @@ def section_bootstrap(con) -> str:
                     str(r["pipeline_rank"]),
                     f"{r['rank_p05']} – {r['rank_p95']}",
                     pct(r["prob_top5"], 0),
+                    _deals(r),
                 ]
                 for r in by_model[m]
             ],
@@ -565,8 +575,12 @@ def section_bootstrap(con) -> str:
     return (
         '<section class="card"><h2>How certain are the rankings?</h2>'
         f'<p class="sub">Credited pipeline share with a 90% bootstrap interval ({n} resamples of '
-        "opportunities; the Markov chain is also refitted on resampled journeys each time). "
-        "Campaigns whose intervals overlap cannot be reliably ranked against each other.</p>"
+        "leads, each with its journey and deal; the Markov chain is refitted each time). "
+        "Campaigns whose intervals overlap cannot be reliably ranked against each other. "
+        "The intervals are too narrow: in a coverage study (make calibration) a nominal 90% "
+        "interval contained the expected credit 74-82% of the time, and about half the time "
+        f"for campaigns with fewer than {MIN_DEALS_FOR_INTERVAL} credited deals (marked *). "
+        "They measure sampling noise, not whether the credit is causal.</p>"
         f'<label class="sub">Model <select data-switch="boot">{options}</select></label>'
         f"{''.join(panels)}</section>"
     )

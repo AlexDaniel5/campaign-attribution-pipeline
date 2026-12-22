@@ -117,3 +117,33 @@ def test_hundreds_of_campaigns_are_fast():
     result = removal_effects(journeys)
     assert time.perf_counter() - t0 < 10
     assert sum(result.weights.values()) == pytest.approx(1.0)
+
+
+def test_importing_the_package_leaves_numpy_nothing_to_delete_from_the_environment():
+    """numpy's first import adds OPENBLAS_MAIN_FREE / GOTOBLAS_MAIN_FREE to
+    os.environ and deletes them again; inside dbt's Markov Python model that
+    races with other worker threads reading the environment (a KeyError in an
+    unrelated model, about 9 imports in 10 under a busy reader). The package
+    sets them first, so numpy must find nothing to add."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if not k.endswith("BLAS_MAIN_FREE")}
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys, campaign_attribution\n"
+            "assert 'numpy' in sys.modules\n"
+            "print(os.environ.get('OPENBLAS_MAIN_FREE'), os.environ.get('GOTOBLAS_MAIN_FREE'))",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    # Still set after numpy's import: numpy did not add (and then delete) them.
+    assert out.stdout.split() == ["1", "1"]

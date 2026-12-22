@@ -60,7 +60,27 @@ sources:
         description: >
           True incremental opportunities, pipeline and won revenue per
           campaign as of the snapshot date, from counterfactual replays of
-          every lead journey without that campaign.
+          every lead journey without that campaign (leave-one-out), plus two
+          additive splits of the same replays: the exact Shapley value of
+          each campaign's pipeline contribution, and the Shapley value when
+          a lead's acquisition campaign is necessary for it to exist (see
+          campaign_attribution/shapley.py and the README).
         columns:
           - name: campaign_id
             data_tests: [unique, not_null]
+      - name: sim_opportunity_truth
+        description: >
+          Journey-level truth: for every opportunity whose lead was touched
+          by marketing, the exact Shapley split of its incremental pipeline
+          among the campaigns that touched the lead (including touches the
+          CRM never recorded). Rows exist only for converted leads; a lead
+          converted by sales follow-up alone has all-zero values.
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              arguments:
+                combination_of_columns: ['opportunity_id', 'campaign_id']
+        columns:
+          - name: opportunity_id
+            data_tests: [not_null]
+          - name: campaign_id
+            data_tests: [not_null]

@@ -61,11 +61,12 @@ import random
 import statistics
 import tempfile
 import time
-from collections import defaultdict
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import duckdb
 
@@ -75,7 +76,7 @@ from campaign_attribution.build_warehouse import (
     configure_logging,
 )
 from campaign_attribution.extract import render_extract
-from campaign_attribution.generator import simulate_world
+from campaign_attribution.generator import simulate_world, simulation_tables
 from campaign_attribution.loader import load_warehouse
 from campaign_attribution.markov import removal_effects
 from campaign_attribution.pipeline import REPO_ROOT, PipelineError, describe_failures, run_dbt
@@ -195,20 +196,35 @@ def bootstrap_with_roi(
     """Percentile bootstrap of campaign pipeline shares and expected-revenue
     ROI for every model. Returns (share rows, ROI rows).
 
-    Rule-based models: credits per opportunity are fixed by the touches, so
-    resampling opportunities captures the sampling uncertainty. Markov: the
-    weights are themselves estimated, so each replicate also resamples the
-    lead journeys and refits the chain before re-crediting. (Journeys and
-    opportunities are resampled independently, a simplification: they share
-    leads, which makes the Markov intervals slightly conservative.)
+    Resampling unit: the LEAD. Each replicate draws leads with replacement;
+    a drawn lead brings its journey (the Markov chain's training data) and
+    its opportunity, if it has one, with its touches. Rule-based credits
+    are fixed by the touches; the Markov weights are refitted on the
+    drawn journeys before re-crediting. Drawing journeys and opportunities
+    from the same leads keeps their dependence (a converted lead's journey
+    and its opportunity move together), which resampling them separately
+    ignored. In this simulation a lead has at most one opportunity; with
+    real data, several opportunities of one account would make the
+    ACCOUNT the unit to resample.
 
     ROI: each replicate recomputes every campaign's credited expected
     revenue (credit x amount x stage win probability, as in
-    fct_campaign_attribution_roi) over the resampled deals and divides by
-    the campaign's budget, which is fixed. The 90% percentile interval
-    shows how far ROI moves from deal-level sampling noise alone;
-    ``boot_frac_roi_positive`` is the share of replicates with ROI > 0 (a
-    bootstrap proportion, not a Bayesian posterior probability).
+    fct_campaign_attribution_roi) over the drawn deals and divides by the
+    campaign's budget, which is fixed. ``boot_frac_roi_positive`` is the
+    share of replicates with ROI > 0 (a bootstrap proportion, not a
+    Bayesian posterior probability).
+
+    ``credited_opportunities`` is the number of deals behind each
+    estimate. Percentile intervals from a handful of deals are too narrow
+    (a campaign credited on one deal has an interval that just reflects
+    whether that deal was drawn): campaign_attribution.calibration measures
+    the actual coverage, and the report and dashboard flag intervals with
+    fewer than MIN_DEALS_FOR_INTERVAL deals.
+
+    What the intervals measure: sampling noise in the observed deals,
+    given the model. They say nothing about whether the model's credit is
+    causal (see the calibration study: they rarely cover the TRUE
+    incremental share).
     """
     rng = random.Random(seed)
     rows = con.execute(
@@ -236,53 +252,84 @@ def bootstrap_with_roi(
         )
         o.credits[campaign] += credit
 
-    touches = con.execute(
-        "select opportunity_id, any_value(amount_usd), "
-        "list(campaign_id order by touch_rank) "
-        "from intermediate.int_opportunity_touches group by opportunity_id"
-    ).fetchall()
-    journeys = [
-        (list(path), bool(conv))
-        for path, conv in con.execute(
-            "select campaign_path, is_converted from intermediate.int_lead_journeys "
+    touches = {
+        opp: (opp, amount, list(path))
+        for opp, amount, path in con.execute(
+            "select opportunity_id, any_value(amount_usd), "
+            "list(campaign_id order by touch_rank) "
+            "from intermediate.int_opportunity_touches group by opportunity_id"
+        ).fetchall()
+    }
+    lead_of_opp = dict(
+        con.execute(
+            "select o.opportunity_id, c.lead_id from staging.stg_opportunities o "
+            "inner join staging.stg_contacts c on o.contact_id = c.contact_id"
+        ).fetchall()
+    )
+    leads = [
+        (lead, list(path), bool(conv))
+        for lead, path, conv in con.execute(
+            "select lead_id, campaign_path, is_converted from intermediate.int_lead_journeys "
             "order by lead_id"
         ).fetchall()
     ]
+    opps_of_lead: dict[int, list[int]] = defaultdict(list)
+    for opp in sorted(touches):
+        opps_of_lead[lead_of_opp[opp]].append(opp)
+    # A deal whose lead has no journey row (cannot happen with an attributed
+    # deal, but keep it in the population rather than drop it silently).
+    journey_leads = {lead for lead, _, _ in leads}
+    for opp in sorted(touches):
+        if lead_of_opp[opp] not in journey_leads:
+            leads.append((lead_of_opp[opp], [], False))
+            journey_leads.add(lead_of_opp[opp])
     names = dict(
         con.execute("select campaign_id, campaign_name from staging.stg_campaigns").fetchall()
     )
 
-    def markov_opps(weights: dict[int, float], sample: Sequence[tuple]) -> list[OpportunityCredits]:
+    def markov_opps(weights: dict[int, float], opp_ids: Sequence[int]) -> list[OpportunityCredits]:
         return [
-            OpportunityCredits(float(a), _markov_credits(cs, weights), float(expected_value[o]))
-            for o, a, cs in sample
+            OpportunityCredits(
+                float(touches[o][1]),
+                _markov_credits(touches[o][2], weights),
+                float(expected_value[o]),
+            )
+            for o in opp_ids
         ]
 
+    def journeys(sample: Sequence[tuple]) -> list[tuple[list[int], bool]]:
+        return [(path, conv) for _, path, conv in sample if path]
+
     point_opps = {m: list(opps.values()) for m, opps in by_model.items()}
-    point_opps["markov"] = markov_opps(removal_effects(journeys).weights, touches)
+    point_opps["markov"] = markov_opps(removal_effects(journeys(leads)).weights, sorted(touches))
     point = {m: _campaign_shares(opps) for m, opps in point_opps.items()}
     point_roi = {
         m: _roi(_campaign_totals(opps, "expected"), budgets) for m, opps in point_opps.items()
+    }
+    deals = {
+        m: Counter(c for o in opps for c, w in o.credits.items() if w > 0)
+        for m, opps in point_opps.items()
     }
 
     samples: dict[str, list[dict[int, float]]] = defaultdict(list)
     roi_samples: dict[str, list[dict[int, float]]] = defaultdict(list)
     t0 = time.perf_counter()
     for _ in range(n_boot):
-        idx = [rng.randrange(len(touches)) for _ in touches]
+        drawn = [leads[rng.randrange(len(leads))] for _ in leads]
+        opp_ids = [o for lead, _, _ in drawn for o in opps_of_lead.get(lead, ())]
         for model, opps in sorted(by_model.items()):
-            ordered = [opps[touches[i][0]] for i in idx if touches[i][0] in opps]
+            ordered = [opps[o] for o in opp_ids if o in opps]
             samples[model].append(_campaign_shares(ordered))
             roi_samples[model].append(_roi(_campaign_totals(ordered, "expected"), budgets))
-        resampled_journeys = [journeys[rng.randrange(len(journeys))] for _ in journeys]
-        weights = removal_effects(resampled_journeys).weights
-        m_opps = markov_opps(weights, [touches[i] for i in idx])
+        weights = removal_effects(journeys(drawn)).weights
+        m_opps = markov_opps(weights, opp_ids)
         samples["markov"].append(_campaign_shares(m_opps))
         roi_samples["markov"].append(_roi(_campaign_totals(m_opps, "expected"), budgets))
     log.info(
-        "bootstrap: %d replicates x %d models in %.1fs",
+        "bootstrap: %d replicates x %d models over %d leads in %.1fs",
         n_boot,
         len(samples),
+        len(leads),
         time.perf_counter() - t0,
     )
 
@@ -307,6 +354,7 @@ def bootstrap_with_roi(
                     int(round(_percentile(ranks, 0.95))),
                     sum(r[c] <= 5 for r in replicate_ranks) / n_boot,
                     n_boot,
+                    deals[model][c],
                 )
             )
     roi_rows = []
@@ -324,6 +372,7 @@ def bootstrap_with_roi(
                     _percentile(values, 0.95),
                     sum(v > 0 for v in values) / n_boot,
                     n_boot,
+                    deals[model][c],
                 )
             )
     return out, roi_rows
@@ -341,6 +390,7 @@ BOOTSTRAP_COLUMNS = {
     "rank_p95": "integer",
     "prob_top5": "double",
     "replicates": "integer",
+    "credited_opportunities": "integer",
 }
 
 
@@ -354,7 +404,12 @@ ROI_COLUMNS = {
     "roi_p95": "double",
     "boot_frac_roi_positive": "double",
     "replicates": "integer",
+    "credited_opportunities": "integer",
 }
+
+# Fewer credited deals than this: the percentile interval is not reported as
+# reliable (see campaign_attribution.calibration for the measured coverage).
+MIN_DEALS_FOR_INTERVAL = 10
 
 
 # ---------------------------------------------------------------------------
@@ -406,16 +461,19 @@ def default_scenarios(base: GeneratorConfig) -> list[Scenario]:
 
 def _build_scenario(
     db: Path, cfg: GeneratorConfig, dbt_vars: dict, target_dir: Path | None = None
-) -> None:
+) -> dict[str, float]:
+    """Simulate ``cfg``, load it into ``db`` and build; return the world's
+    ground-truth position diagnostics (see generator.World.diagnostics)."""
     world = simulate_world(cfg)
     con = duckdb.connect(str(db))
     try:
         data = render_extract(world, cfg.as_of)
-        data["sim_campaign_ground_truth"] = world.ground_truth
+        data.update(simulation_tables(world))
         load_warehouse(con, data, cfg.as_of)
     finally:
         con.close()
     _rerun_attribution(db, cfg, dbt_vars, full=True, target_dir=target_dir)
+    return world.diagnostics
 
 
 def _rerun_attribution(
@@ -531,9 +589,17 @@ def _evaluate_world(task: WorldTask) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     db = work / "warehouse.duckdb"
     t0 = time.perf_counter()
-    _build_scenario(db, cfg, {}, target_dir=work)
+    diagnostics = _build_scenario(db, cfg, {}, target_dir=work)
     con = duckdb.connect(str(db))
     try:
+        journey_accuracy = con.execute(
+            "select truth_basis, attribution_model, journey_split_error, accuracy_rank "
+            "from marts.fct_attribution_journey_accuracy"
+        ).fetchall()
+        truth_sensitivity = con.execute(
+            "select truth_basis, attribution_model, share_error_tvd, rank_correlation, "
+            "accuracy_rank from marts.fct_attribution_truth_sensitivity"
+        ).fetchall()
         evaluation = con.execute(
             "select attribution_model, share_error_tvd, rank_correlation, accuracy_rank "
             "from marts.fct_attribution_model_evaluation"
@@ -552,17 +618,29 @@ def _evaluate_world(task: WorldTask) -> dict:
         "seed": cfg.seed,
         "evaluation": evaluation,
         "bias": bias,
+        "truth_sensitivity": truth_sensitivity,
+        "journey_accuracy": journey_accuracy,
+        "diagnostics": diagnostics,
         "opportunities": opportunities[0][0],
         "seconds": time.perf_counter() - t0,
     }
 
 
-def _run_worlds(tasks: list[WorldTask], jobs: int) -> list[dict]:
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _run_in_pool(func: Callable[[_T], _R], tasks: Sequence[_T], jobs: int) -> list[_R]:
+    """``[func(t) for t in tasks]``, in ``jobs`` worker processes."""
     if jobs <= 1:
-        return [_evaluate_world(t) for t in tasks]
+        return [func(t) for t in tasks]
     ctx = multiprocessing.get_context("spawn")  # dbt and DuckDB are not fork-safe
     with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as pool:
-        return list(pool.map(_evaluate_world, tasks))
+        return list(pool.map(func, tasks))
+
+
+def _run_worlds(tasks: list[WorldTask], jobs: int) -> list[dict]:
+    return _run_in_pool(_evaluate_world, tasks, jobs)
 
 
 def sign_test_p(positives: int, n: int) -> float:
@@ -573,6 +651,20 @@ def sign_test_p(positives: int, n: int) -> float:
     k = min(positives, n - positives)
     tail = sum(math.comb(n, i) for i in range(k + 1)) / 2**n
     return min(1.0, 2 * tail)
+
+
+def holm_adjust(p_values: Sequence[float]) -> list[float]:
+    """Holm-Bonferroni adjusted p-values (family-wise error control, valid
+    under any dependence between the tests). NaN inputs stay NaN and do not
+    count towards the family size."""
+    order = sorted((p, i) for i, p in enumerate(p_values) if not math.isnan(p))
+    m = len(order)
+    out = [float("nan")] * len(p_values)
+    running = 0.0
+    for k, (p, i) in enumerate(order):
+        running = max(running, min(1.0, (m - k) * p))
+        out[i] = running
+    return out
 
 
 def summarise_stability(results: list[dict]) -> tuple[list[tuple], list[tuple]]:
@@ -624,6 +716,9 @@ def summarise_stability(results: list[dict]) -> tuple[list[tuple], list[tuple]]:
                 sign_test_p(over, over + under),
             )
         )
+    # Every (group, model) cell is one test; control the family-wise error.
+    adjusted = holm_adjust([row[-1] for row in bias_rows])
+    bias_rows = [(*row, p) for row, p in zip(bias_rows, adjusted, strict=True)]
     return model_rows, bias_rows
 
 
@@ -649,6 +744,7 @@ BIAS_COLUMNS = {
     "max_credit_to_truth_ratio": "double",
     "share_of_worlds_overcredited": "double",
     "sign_test_p": "double",
+    "holm_p": "double",
 }
 WORLD_COLUMNS = {
     "study": "varchar",
@@ -735,7 +831,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--seeds",
         type=int,
-        help="Worlds per setting (default: 10 for stability, 3 for sensitivity).",
+        help="Worlds per setting (default: 30 for stability, 3 for sensitivity).",
     )
     parser.add_argument("--jobs", type=int, default=4, help="Worlds built in parallel.")
     add_generator_args(parser)
@@ -764,7 +860,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.analysis in {"stability", "all"}:
         base = config_from_args(args)
         with tempfile.TemporaryDirectory(dir=args.workdir) as tmp:
-            results = _run_worlds(stability_tasks(base, args.seeds or 10, Path(tmp)), args.jobs)
+            results = _run_worlds(stability_tasks(base, args.seeds or 30, Path(tmp)), args.jobs)
         model_rows, bias_rows = summarise_stability(results)
         con = duckdb.connect(str(db))
         try:

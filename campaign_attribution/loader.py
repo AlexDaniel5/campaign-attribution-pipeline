@@ -10,6 +10,12 @@ columns stamped by the loader:
                  simulated clock so scenarios are deterministic.
   _load_id       id of the load (the pipeline run id): a failed run's rows
                  can be removed exactly.
+  _load_row      position of the row in the delivered file. The CRM's
+                 last_modified_date is a DATE, so two versions of a member
+                 changed on the same day tie on it; the feed lists changes
+                 in the order they happened, so the later row wins
+                 (int_campaign_touches). Without it the winner of a
+                 same-day tie was undefined.
 
 Full-state objects (campaigns, leads, contacts, opportunities) are
 replaced on every load, like a full Salesforce sync, except when the
@@ -28,13 +34,24 @@ Every load is validated before anything is written:
     parse as the column's type are quarantined in raw.raw_rejected_rows
     with the reason. If more than ``max_reject_share`` of a table's rows
     are rejected the whole load fails: that is a broken file, not a few
-    bad records.
+    bad records;
+  * truncation: a full-state extract that would delete more than
+    ``max_deleted_share`` of the rows already loaded (records missing from
+    the new export) fails the load. CRM objects are rarely deleted in bulk;
+    a file that suddenly lacks a large share of them is a truncated or
+    filtered export, and replacing the table with it would silently drop
+    that part of the funnel. An empty file is the extreme case.
 
 Rows are written to CSV landing files; DuckDB reads each file, checks
 every value with TRY_CAST, and inserts the valid rows in bulk (two orders
 of magnitude faster than row inserts, and several times faster than
 validating in Python). The whole load is one transaction: it applies
 completely or not at all.
+
+A table can also arrive as a ``LandedFile`` already in the landing format
+(``LandingWriter``), written row by row by a producer that never holds
+the extract in memory (campaign_attribution.extract.stream_extract). The
+same validation, quarantine and guards apply.
 """
 
 from __future__ import annotations
@@ -44,6 +61,7 @@ import json
 import logging
 import tempfile
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -58,6 +76,7 @@ SIMULATION_SCHEMA = "simulation"
 APPEND_ONLY_TABLES = frozenset({"raw_campaign_members"})
 REJECTED_TABLE = "raw_rejected_rows"
 DEFAULT_MAX_REJECT_SHARE = 0.05
+DEFAULT_MAX_DELETED_SHARE = 0.10
 
 # Column order matters: it must match the CSV files written below.
 TABLE_DDL: dict[str, str] = {
@@ -137,18 +156,32 @@ SIMULATION_DDL: dict[str, str] = {
         touched_leads                     INTEGER,
         true_incremental_opportunities    DOUBLE,
         true_incremental_pipeline_usd     DOUBLE,
-        true_incremental_won_revenue_usd  DOUBLE
+        true_incremental_won_revenue_usd  DOUBLE,
+        shapley_pipeline_usd              DOUBLE,
+        shapley_pipeline_acquisition_gated_usd DOUBLE
+    """,
+    "sim_opportunity_truth": """
+        opportunity_id                          INTEGER,
+        campaign_id                             INTEGER,
+        shapley_pipeline_usd                    DOUBLE,
+        shapley_pipeline_acquisition_gated_usd  DOUBLE
     """,
 }
 
-METADATA_COLUMNS = {"_extract_date": "DATE", "_loaded_at": "TIMESTAMP", "_load_id": "VARCHAR"}
+METADATA_COLUMNS = {
+    "_extract_date": "DATE",
+    "_loaded_at": "TIMESTAMP",
+    "_load_id": "VARCHAR",
+    "_load_row": "BIGINT",
+}
 REJECTED_DDL = """
     table_name     VARCHAR,
     reason         VARCHAR,
     record_json    VARCHAR,
     _extract_date  DATE,
     _loaded_at     TIMESTAMP,
-    _load_id       VARCHAR
+    _load_id       VARCHAR,
+    _load_row      BIGINT
 """
 
 
@@ -162,6 +195,58 @@ class SchemaDriftError(LoadError):
 
 class RejectThresholdError(LoadError):
     """Too many rows of a table failed validation."""
+
+
+class TruncatedExtractError(LoadError):
+    """A full-state extract lacks too many of the rows already loaded."""
+
+
+@dataclass(frozen=True)
+class LandedFile:
+    """A table already written in the landing format by ``LandingWriter``:
+    no header, the row's position, then the table's columns in TABLE_DDL
+    order; '' is NULL."""
+
+    path: Path
+    rows: int
+
+
+class LandingWriter:
+    """Write one table's rows to a landing file as they are produced.
+
+    with LandingWriter(path, "raw_leads") as w:
+        for row in rows:
+            w.write(row)
+    landed = w.landed
+    """
+
+    def __init__(self, path: Path, table: str) -> None:
+        self.path = path
+        self.names = column_names(table)
+        self._fh = path.open("w", newline="")
+        # "\n" line endings: read_csv then accepts newlines inside quoted values.
+        self._writer = csv.writer(self._fh, lineterminator="\n")
+        self.rows = 0
+
+    def write(self, row: dict[str, Any]) -> None:
+        # Only the table's columns are written: a missing one lands as NULL
+        # and an extra one is dropped. Schema drift is detected and reported
+        # before landing (load_extract), not here.
+        self._writer.writerow([self.rows, *[row.get(c) for c in self.names]])
+        self.rows += 1
+
+    def close(self) -> None:
+        self._fh.close()
+
+    @property
+    def landed(self) -> LandedFile:
+        return LandedFile(self.path, self.rows)
+
+    def __enter__(self) -> LandingWriter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 @dataclass
@@ -254,20 +339,22 @@ def _validate_columns(table: str, rows: list[dict[str, Any]], expected: list[str
 def _land(
     con: duckdb.DuckDBPyConnection,
     table: str,
-    rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]] | LandedFile,
     cols: list[tuple[str, str]],
     path: Path,
-) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+) -> tuple[str, list[tuple[str, int, dict[str, Any]]]]:
     """Land ``rows`` as a CSV (streamed: no second in-memory copy of the
     extract) and return a query over it, all VARCHAR plus a reject reason
     per row, and the rejected rows with their reason. The query reads the
-    file directly, so nothing is materialised in DuckDB either."""
+    file directly, so nothing is materialised in DuckDB either. Rejected
+    rows come back as (reason, position in the file, row)."""
     names = [c for c, _ in cols]
-    with path.open("w", newline="") as fh:
-        # "\n" line endings: read_csv then accepts newlines inside quoted values.
-        csv.writer(fh, lineterminator="\n").writerows(
-            [i, *[r.get(c) for c in names]] for i, r in enumerate(rows)
-        )
+    if isinstance(rows, LandedFile):
+        path = rows.path
+    else:
+        with LandingWriter(path, table) as writer:
+            for row in rows:
+                writer.write(row)
     columns = ", ".join(f"'{c}': 'VARCHAR'" for c in ["_row", *names])
     reason = _reject_reason_sql(cols, PRIMARY_KEYS.get(table))
     landed = (
@@ -275,12 +362,16 @@ def _land(
         f"columns = {{{columns}}}, header = false, nullstr = '', quote = '\"', "
         "escape = '\"', auto_detect = false))"
     )
-    rejected = [
-        (why, rows[int(i)])
-        for i, why in con.execute(
-            f"SELECT _row, _reject_reason FROM {landed} WHERE _reject_reason IS NOT NULL"
-        ).fetchall()
-    ]
+    found = con.execute(
+        f"SELECT _row, _reject_reason, {', '.join(names)} FROM {landed} "
+        "WHERE _reject_reason IS NOT NULL ORDER BY _row"
+    ).fetchall()
+    if isinstance(rows, LandedFile):  # the record as delivered: text values
+        rejected = [
+            (why, int(i), dict(zip(names, values, strict=True))) for i, why, *values in found
+        ]
+    else:
+        rejected = [(why, int(i), rows[int(i)]) for i, why, *_ in found]
     return landed, rejected
 
 
@@ -298,10 +389,33 @@ def _insert_valid(
     before = con.execute(f"SELECT count(*) FROM {fqtn}").fetchall()[0][0]
     con.execute(
         f"INSERT INTO {fqtn} ({', '.join(names + list(METADATA_COLUMNS))}) "
-        f"SELECT {casts}, ?::DATE, ?::TIMESTAMP, ? FROM {landed} WHERE _reject_reason IS NULL",
+        f"SELECT {casts}, ?::DATE, ?::TIMESTAMP, ?, CAST(_row AS BIGINT) "
+        f"FROM {landed} WHERE _reject_reason IS NULL",
         meta,
     )
     return int(con.execute(f"SELECT count(*) FROM {fqtn}").fetchall()[0][0] - before)
+
+
+def _check_deletions(
+    con: duckdb.DuckDBPyConnection, table: str, fqtn: str, landed: str, max_share: float
+) -> None:
+    """Refuse a full-state extract that lacks too many already-loaded rows."""
+    pk = PRIMARY_KEYS[table]
+    loaded, missing = con.execute(
+        f"SELECT count(*), count(*) FILTER (WHERE {pk} NOT IN ("
+        f"SELECT CAST({pk} AS INTEGER) FROM {landed} WHERE _reject_reason IS NULL)) FROM {fqtn}"
+    ).fetchall()[0]
+    if loaded and missing / loaded > max_share:
+        if missing == loaded:
+            what = "the extract is empty (or every row was rejected)"
+        else:
+            what = f"{missing:,} of the {loaded:,} rows already loaded are missing from it"
+        raise TruncatedExtractError(
+            f"{table}: {what} ({missing / loaded:.0%}, limit {max_share:.0%}). A full-state "
+            "export that drops that much is almost always truncated or filtered, so it is "
+            "refused and nothing was written; re-deliver the complete file (or, for a real "
+            "bulk deletion, load it with a higher max_deleted_share)."
+        )
 
 
 # --- schema management -----------------------------------------------------
@@ -324,9 +438,16 @@ def create_schema(con: duckdb.DuckDBPyConnection, *, replace: bool = False) -> N
         if replace:
             con.execute(f"DROP TABLE IF EXISTS {SIMULATION_SCHEMA}.{table}")
         con.execute(f"CREATE TABLE IF NOT EXISTS {SIMULATION_SCHEMA}.{table} ({ddl})")
+        for col, typ in _columns(ddl):  # forward-migrate older warehouses
+            con.execute(
+                f"ALTER TABLE {SIMULATION_SCHEMA}.{table} ADD COLUMN IF NOT EXISTS {col} {typ}"
+            )
     if replace:
         con.execute(f"DROP TABLE IF EXISTS {RAW_SCHEMA}.{REJECTED_TABLE}")
     con.execute(f"CREATE TABLE IF NOT EXISTS {RAW_SCHEMA}.{REJECTED_TABLE} ({REJECTED_DDL})")
+    con.execute(
+        f"ALTER TABLE {RAW_SCHEMA}.{REJECTED_TABLE} ADD COLUMN IF NOT EXISTS _load_row BIGINT"
+    )
 
 
 # --- loading ---------------------------------------------------------------
@@ -346,15 +467,105 @@ def _copy(con, fqtn: str, cols: list[str], rows: list[list[Any]], landing: Path)
     _copy_file(con, fqtn, cols, path)
 
 
+def _load_simulation_table(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: list[dict[str, Any]] | LandedFile,
+    landing: Path,
+    result: LoadResult,
+) -> None:
+    """Replace a simulation-only table (ground truth: no validation needed)."""
+    if isinstance(rows, LandedFile):
+        raise TypeError(f"{table}: simulation tables are passed as rows, not landed files")
+    cols = _columns(SIMULATION_DDL[table])
+    fqtn = f"{SIMULATION_SCHEMA}.{table}"
+    con.execute(f"DELETE FROM {fqtn}")
+    valid = [[_csv_value(r[c]) for c, _ in cols] for r in rows]
+    if valid:
+        _copy(con, fqtn, [c for c, _ in cols], valid, landing)
+    result.rows_loaded[table] = len(valid)
+
+
+def _load_crm_table(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: list[dict[str, Any]] | LandedFile,
+    extract_date: date,
+    meta: list[str],
+    landing: Path,
+    result: LoadResult,
+    *,
+    max_reject_share: float,
+    max_deleted_share: float,
+) -> None:
+    """Validate one CRM table, quarantine bad rows, then replace (full-state)
+    or append (member feed). Runs inside load_extract's transaction."""
+    fqtn = f"{RAW_SCHEMA}.{table}"
+    cols = _columns(TABLE_DDL[table])
+    names = [c for c, _ in cols]
+    # A LandedFile is written in the expected columns by construction.
+    extra = [] if isinstance(rows, LandedFile) else _validate_columns(table, rows, names)
+    if extra:
+        result.ignored_columns[table] = extra
+        log.warning("%s: ignoring new upstream columns %s", table, extra)
+
+    full_state = table not in APPEND_ONLY_TABLES
+    if full_state:
+        loaded = con.execute(f"SELECT max(_extract_date) FROM {fqtn}").fetchall()[0][0]
+        if loaded is not None and extract_date < loaded:
+            log.warning(
+                "%s: extract %s is older than the loaded %s; keeping the newer state",
+                table,
+                extract_date,
+                loaded,
+            )
+            result.stale_tables_skipped.append(table)
+            return
+
+    csv_path = landing / f"{fqtn.replace('.', '__')}.csv"
+    staged, rejected = _land(con, table, rows, cols, csv_path)
+    n_rows = rows.rows if isinstance(rows, LandedFile) else len(rows)
+    if n_rows and len(rejected) / n_rows > max_reject_share:
+        examples = "; ".join(r for r, _, _ in rejected[:3])
+        raise RejectThresholdError(
+            f"{table}: {len(rejected)} of {n_rows} rows failed validation "
+            f"(limit {max_reject_share:.0%}), e.g. {examples}. The file is probably "
+            "malformed or a column changed type upstream; fix the export and "
+            "re-deliver it."
+        )
+    if full_state:
+        _check_deletions(con, table, fqtn, staged, max_deleted_share)
+        con.execute(f"DELETE FROM {fqtn}")
+    written = _insert_valid(con, fqtn, staged, cols, meta)
+    if rejected:
+        _copy(
+            con,
+            f"{RAW_SCHEMA}.{REJECTED_TABLE}",
+            ["table_name", "reason", "record_json", *METADATA_COLUMNS],
+            [
+                [table, reason, json.dumps(row, default=_json_default), *meta, i]
+                for reason, i, row in rejected
+            ],
+            landing,
+        )
+        for reason, _, _ in rejected:
+            key = f"{table}: {reason.split(':')[0]}"
+            result.reject_reasons[key] = result.reject_reasons.get(key, 0) + 1
+        log.warning("%s: quarantined %d invalid rows", table, len(rejected))
+    result.rows_loaded[table] = written
+    result.rows_rejected[table] = len(rejected)
+
+
 def load_extract(
     con: duckdb.DuckDBPyConnection,
-    data: dict[str, list[dict[str, Any]]],
+    data: Mapping[str, list[dict[str, Any]] | LandedFile],
     extract_date: date,
     *,
     loaded_at: datetime | None = None,
     load_id: str | None = None,
     landing_dir: Path | None = None,
     max_reject_share: float = DEFAULT_MAX_REJECT_SHARE,
+    max_deleted_share: float = DEFAULT_MAX_DELETED_SHARE,
 ) -> LoadResult:
     """Validate and load one extract in a single transaction.
 
@@ -397,71 +608,12 @@ def load_extract(
         try:
             for table, rows in data.items():
                 if table in SIMULATION_DDL:
-                    cols = _columns(SIMULATION_DDL[table])
-                    fqtn = f"{SIMULATION_SCHEMA}.{table}"
-                    con.execute(f"DELETE FROM {fqtn}")
-                    valid = [[_csv_value(r[c]) for c, _ in cols] for r in rows]
-                    if valid:
-                        _copy(con, fqtn, [c for c, _ in cols], valid, landing)
-                    result.rows_loaded[table] = len(valid)
-                    continue
-
-                fqtn = f"{RAW_SCHEMA}.{table}"
-                cols = _columns(TABLE_DDL[table])
-                names = [c for c, _ in cols]
-                extra = _validate_columns(table, rows, names)
-                if extra:
-                    result.ignored_columns[table] = extra
-                    log.warning("%s: ignoring new upstream columns %s", table, extra)
-
-                if table not in APPEND_ONLY_TABLES:
-                    if not rows and con.execute(f"SELECT count(*) FROM {fqtn}").fetchall()[0][0]:
-                        raise LoadError(
-                            f"{table}: the extract is empty but the loaded table is not. A "
-                            "full-state export with no rows is almost always a failed or "
-                            "truncated export, so it is refused; re-deliver the file."
-                        )
-                    loaded = con.execute(f"SELECT max(_extract_date) FROM {fqtn}").fetchall()[0][0]
-                    if loaded is not None and extract_date < loaded:
-                        log.warning(
-                            "%s: extract %s is older than the loaded %s; keeping the newer state",
-                            table,
-                            extract_date,
-                            loaded,
-                        )
-                        result.stale_tables_skipped.append(table)
-                        continue
-
-                csv_path = landing / f"{fqtn.replace('.', '__')}.csv"
-                staged, rejected = _land(con, table, rows, cols, csv_path)
-                if rows and len(rejected) / len(rows) > max_reject_share:
-                    examples = "; ".join(r for r, _ in rejected[:3])
-                    raise RejectThresholdError(
-                        f"{table}: {len(rejected)} of {len(rows)} rows failed validation "
-                        f"(limit {max_reject_share:.0%}), e.g. {examples}. The file is probably "
-                        "malformed or a column changed type upstream; fix the export and "
-                        "re-deliver it."
-                    )
-                if table not in APPEND_ONLY_TABLES:
-                    con.execute(f"DELETE FROM {fqtn}")
-                written = _insert_valid(con, fqtn, staged, cols, meta)
-                if rejected:
-                    _copy(
-                        con,
-                        f"{RAW_SCHEMA}.{REJECTED_TABLE}",
-                        ["table_name", "reason", "record_json", *METADATA_COLUMNS],
-                        [
-                            [table, reason, json.dumps(row, default=_json_default), *meta]
-                            for reason, row in rejected
-                        ],
-                        landing,
-                    )
-                    for reason, _ in rejected:
-                        key = f"{table}: {reason.split(':')[0]}"
-                        result.reject_reasons[key] = result.reject_reasons.get(key, 0) + 1
-                    log.warning("%s: quarantined %d invalid rows", table, len(rejected))
-                result.rows_loaded[table] = written
-                result.rows_rejected[table] = len(rejected)
+                    _load_simulation_table(con, table, rows, landing, result)
+                else:
+                    _load_crm_table(
+                        con, table, rows, extract_date, meta, landing, result,
+                        max_reject_share=max_reject_share, max_deleted_share=max_deleted_share,
+                    )  # fmt: skip
             con.execute("COMMIT")
         except duckdb.Error as err:
             con.execute("ROLLBACK")
@@ -483,7 +635,7 @@ def load_extract(
 
 def load_warehouse(
     con: duckdb.DuckDBPyConnection,
-    data: dict[str, list[dict[str, Any]]],
+    data: Mapping[str, list[dict[str, Any]] | LandedFile],
     extract_date: date | None = None,
 ) -> dict[str, int]:
     """Rebuild the raw schema from scratch with a single extract."""

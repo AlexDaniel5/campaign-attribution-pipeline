@@ -11,7 +11,8 @@ CAMPAIGNS ?= 30
 EXTRACTS ?= 14
 INTERVAL ?= 1
 SIZES ?= 1000 10000
-SEEDS ?= 10
+REPEATS ?= 1
+SEEDS ?= 30
 JOBS ?= 4
 PORT ?= 8501
 VENV ?= .venv
@@ -21,7 +22,8 @@ DBT_DEPS_STAMP := dbt_packages/.installed
 
 .PHONY: setup demo install install-dev install-dashboard deps warehouse build dbt-test \
         unit-test freshness pytest integration-test pipeline scenarios ops-report \
-        bootstrap robustness stability sensitivity analysis report dashboard benchmark \
+        bootstrap robustness stability sensitivity analysis experiments calibration research \
+        report dashboard benchmark \
         lint lint-python lint-sql format docs all clean
 
 # One-time setup: a virtualenv with every pinned dependency (incl. the
@@ -109,7 +111,7 @@ bootstrap:
 robustness: deps
 	python -m campaign_attribution.analysis robustness --db "$(DUCKDB_PATH)" $(GEN_ARGS)
 
-# Ranking stability and bias consistency across SEEDS simulated worlds (~30 s).
+# Ranking stability and bias consistency across SEEDS simulated worlds (~1 min).
 stability: deps
 	python -m campaign_attribution.analysis stability --db "$(DUCKDB_PATH)" \
 		--seeds $(SEEDS) --jobs $(JOBS) $(GEN_ARGS)
@@ -121,6 +123,19 @@ sensitivity: deps
 
 analysis: dbt-test bootstrap robustness stability sensitivity
 
+# Controlled experiments: does the best model move with the simulated
+# mechanism? 9 experiments x 10 worlds (~2-4 min; README "Why late-touch
+# models win").
+experiments: deps
+	python -m campaign_attribution.experiments --db "$(DUCKDB_PATH)" --jobs $(JOBS)
+
+# Coverage of the bootstrap intervals: 40 worlds with the same marketing plan
+# and re-drawn leads (~2-3 min).
+calibration: deps
+	python -m campaign_attribution.calibration --db "$(DUCKDB_PATH)" --jobs $(JOBS)
+
+research: experiments calibration
+
 # Static HTML report at target/report/attribution_report.html.
 report: analysis
 	python -m campaign_attribution.report --db "$(DUCKDB_PATH)"
@@ -130,9 +145,10 @@ report: analysis
 dashboard:
 	streamlit run dashboard/app.py --server.port $(PORT) -- --db "$(DUCKDB_PATH)"
 
-# Volume benchmarks (results in target/benchmarks; SIZES="1000 10000 100000").
+# Volume benchmarks (results in target/benchmarks; SIZES="1000 10000 100000";
+# REPEATS=3 reports median and range, and checks the repeats built identical data).
 benchmark: deps
-	python -m campaign_attribution.benchmark --sizes $(SIZES)
+	python -m campaign_attribution.benchmark --sizes $(SIZES) --repeats $(REPEATS)
 
 lint: lint-python lint-sql
 

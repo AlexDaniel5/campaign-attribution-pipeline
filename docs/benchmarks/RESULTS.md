@@ -1,12 +1,22 @@
 # Benchmarks
 
-Reproduce with `make benchmark SIZES="1000 10000 100000"` (about 11
-minutes and 12 GB of RAM for the 100k size; see *Limits*). Sizes are
-opportunities; leads, contacts, member rows and campaigns scale with
-them. Each stage runs in its own process, so peak memory is per stage.
-Timings vary by machine; the ratios below are what to look at.
+Reproduce with `make benchmark SIZES="1000 10000 30000"` (add
+`REPEATS=3` for ranges; the 100k size takes about 15 minutes and 4 GB of
+RAM). Sizes are opportunities; leads, contacts, member rows and campaigns
+scale with them. Each stage runs in its own process, so peak memory (max
+RSS) is per stage. With `--repeats N` the benchmark refuses to report if
+any repeat produced different data, so the timings below are of
+identical work.
 
-## What was slow, and what measurably helped
+**Read the wall times with the load average beside them.** This machine
+was shared with another heavy workload during these runs. The previous
+round's code, which then recorded an 11 s dbt full build at 1k, took
+16.5-17.2 s on this machine today at load 1.1-1.2; at load 4-9 the same
+stage took 23-31 s. Timings from different rounds are therefore not
+comparable, and differences under ~20% within this round are noise.
+Memory, row counts and node ordering are stable across runs.
+
+## Previous round: what was slow, and what measurably helped
 
 Every change was found by profiling a real run and kept only if it made a
 measured difference. Before/after pairs were run on the same machine and
@@ -20,72 +30,91 @@ the same simulated world.
 
 Tried and not kept: `preserve_insertion_order = false` for loading cut
 peak memory by 2% at 10k (1,146 -> 1,118 MB): not worth a setting.
+These before/after pairs were measured in the previous round, on a
+quieter machine; they are not comparable with the timings below.
+
+## What changed in this round, measured
+
+| Change | Why | Measured effect |
+|---|---|---|
+| **Streaming generation** (`extract.stream_extract`, `generator.Simulation`): one pass over leads, rows written straight to landing files, nothing kept per lead | the previous round's limit: generate + load needed ~11.5 GB at 100k, all of it the in-memory simulator | generate stage peak **180 MB at 100k** (was part of 11.5 GB); 299k leads: 56 MB through generation and 470 MB through load, against 1,168 MB in memory. Output equals the in-memory path table for table (`test_streaming.py`) |
+| Streaming time cost | CSV rows written during generation instead of Python lists | 299k leads, back to back at load ~1.1: in-memory simulate + two extracts 37.6-45.2 s, streamed 49.1-52.7 s (+17-31%). The in-memory path writes the same landing CSV later, inside the load stage, so part of this moves rather than adds (not separated). ~20x less memory for ~25% more generation time is the trade, and only the benchmark and tests use the generator |
+| **Shapley ground truth** in the generator (new evaluation basis) | journey-level truth independent of every attribution model | in-memory generation at 299k leads, same conditions: previous round's code 31.4-31.7 s, now 37.6-45.2 s (+19-43%). That code itself took 25.9 s in the previous round: the rest of the gap to the previous round is this machine, not the code |
+| Two new evaluation marts (`fct_attribution_truth_sensitivity`, `fct_attribution_journey_accuracy`) | accuracy against all three truths | dbt full build at 1k: HEAD 16.5-17.2 s vs now 18.9-19.8 s, back to back at load ~1.1 (+10-15%) |
+| numpy environment race fix (`campaign_attribution/__init__.py`) | the 100k full refresh failed with `KeyError: 'OPENBLAS_MAIN_FREE'` inside a dbt Python model | reproduced in 89/100 processes before, 0/100 after; regression test in `test_markov.py` |
 
 ## Findings
 
-- **dbt is not the bottleneck.** A full dbt build (36 models, 2
-  snapshots, 262 data tests) takes 11 s at 1k and 26 s at 100k
-  opportunities, i.e. it grows 2.3x for 100x the data. Below ~10k most of
-  the time is dbt's fixed per-node overhead.
-- **The slowest node is Markov at scale**: 12 s of the 26 s at 100k.
-  Profiled: Python transition counting 4.2 s, building the matrix 1.5 s,
-  the inverse 1.4 s, reading 2.1M journeys 1.7 s. Moving the counting
-  into SQL would save ~5 s but split an algorithm the bootstrap reuses;
-  not done.
-- **Incremental processing does not pay off in DuckDB at these sizes.**
-  The daily incremental dbt build (25.3 s at 100k) is as fast as a full
-  refresh (24.9 s): DuckDB rebuilds `int_campaign_touches` from 8.7M feed
-  rows in 0.8 s, while the incremental merge of one day takes 1.7 s.
-  The incremental model stays because it is what keeps the daily cost
-  flat on a warehouse that bills by data scanned, and because its
-  correctness (stale re-deliveries, backfills, rollbacks) is the hard
-  part this project demonstrates; the reconciliation proves it equals a
-  full refresh.
-- **A daily run is dominated by full-state reloads, not by the feed.** At
-  100k the daily delivery carries 146k member rows but also every
-  full-state table (3M leads, 107k contacts and opportunities, 4k
-  campaigns): 13 s to load, and the feed is under 5% of the rows (the
-  split of the time was not measured separately). A CRM that delivers
-  changed records only would shrink most of it.
-- **Checkpoints are cheap**: 1.4 s at 100k (copying the stateful tables,
-  580 MB warehouse).
+- **Memory is no longer limited by the simulator.** The largest stage is
+  now the dbt daily run: 3.7 GB at 100k (dbt full build 3.4 GB, load
+  1.6 GB, generate 0.18 GB). It grows roughly linearly with member rows
+  (1.4 GB at 30k, 0.76 GB at 10k). DuckDB's buffers dominate it; the
+  Markov model's share was not measured separately.
+- **Generation time is now the slowest stage and the true scaling
+  limit**: 52 s at 10k, 159 s at 30k, about 720 s at 100k (2.99M leads,
+  one run at load 4.4), linear in leads,
+  single-threaded pure Python. Parallelising it by lead would keep it
+  deterministic (every lead draws from its own seeded stream), but it is
+  a test-data generator, not part of the pipeline, so this was not done.
+- **dbt stays nearly flat** from 1k to 30k: full build 17.4 s, 17.2 s,
+  20.6 s (fixed per-node overhead dominates), and 36 s full build / 66 s
+  daily run at 100k (one run, load 4.4).
+- **Markov is the slowest node at scale**: 17.8 s in the 100k full build
+  and 25.9 s in the daily run (12 s in the previous round on a quieter
+  machine). A memory-efficient (sparse) Markov was considered and not
+  built: its dense 4k x 4k matrix is 0.13 GB per copy, small against the
+  3.4 GB stage peak, so a sparse version would save little memory; its
+  measured cost is time (Python transition counting, profiled in the
+  previous round).
+- **The incremental daily run is not faster than a full refresh** in
+  DuckDB at these sizes, as in the previous round; it is kept for
+  correctness under late and corrected data (the reconciliation shows it
+  equals a full refresh).
 - **Every delivered member row reached `int_campaign_touches`** at every
-  size (column *reached touches*). This check exists because an earlier
-  benchmark mixed a wall-clock and a simulated clock for `_loaded_at`;
-  the watermark then skipped the whole delivery while the run reported
-  success. The loader now refuses to let load time go backwards.
+  size (column *reached touches*).
 
 ## Limits
 
-- **Memory is the scaling limit, and it is the simulator's.** Generate +
-  load peaks at 11.5 GB at 100k, roughly linear: ~4 GB for the simulated
-  world, ~4 GB for the rendered extract, ~3.5 GB of DuckDB buffers while
-  loading. dbt itself peaks at 3.5 GB. 1M opportunities would need a
-  streaming simulator (render and load per batch of leads); real
-  ingestion reads files and does not have this problem.
-- Single machine, one run per size; no confidence intervals on timings.
-  Differences under ~10% between runs are noise.
+- 100k opportunities is the largest size measured, once, at load 4.4.
+  Extrapolating linearly, 1M opportunities would need ~37 GB for the dbt
+  stages on DuckDB with default settings and ~2 hours to generate; not
+  tested. Real ingestion reads files and does not pay the generation cost.
+- One machine, shared; no confidence intervals on timings.
 
 ## Raw results
 
-Machine: Linux x86_64, 16 CPUs. Python 3.14.4, DuckDB 2.0.1, dbt threads 4. Seed 42. Generated by `python -m campaign_attribution.benchmark`.
+Machine: Linux x86_64, 16 CPUs. Python 3.14.4, DuckDB 2.0.1, dbt threads 4. Seed 42. 1-3 run(s) per size (one load average per run), median (min-max) wall time. Generated by `python -m campaign_attribution.benchmark`.
 
-| opportunities | leads | campaigns | member rows | generate | load | dbt full build | daily run (incremental) | dbt full refresh | peak RSS gen+load | peak RSS dbt | warehouse |
+### Wall time per stage
+
+| opportunities | leads | campaigns | member rows | generate | load | dbt full build | daily run (incremental) | dbt full refresh | report | warehouse | load average |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,001 | 29,900 | 40 | 79,751 | 2.5s | 0.6s | 11.2s | 11.4s | 11.4s | 242 MB | 374 MB | 18 MB |
-| 10,086 | 299,000 | 404 | 857,807 | 25.7s | 4.0s | 12.1s | 14.8s | 12.6s | 1,382 MB | 600 MB | 75 MB |
-| 106,659 | 2,990,000 | 4,038 | 8,695,199 | 349.8s | 37.6s | 25.9s | 40.2s | 24.9s | 11,492 MB | 3,455 MB | 580 MB |
+| 1,001 | 29,900 | 40 | 79,751 | 6.3s (5.5-6.8) | 0.8s (0.7-0.9) | 17.4s (16.6-20.9) | 18.2s (15.8-20.1) | 18.2s (17.4-29.0) | 0.4s (0.4-0.5) | 19 MB | 1.1, 1.3, 1.4 |
+| 10,086 | 299,000 | 404 | 857,807 | 52.4s (47.9-53.5) | 1.6s (1.4-1.7) | 17.2s (16.6-18.8) | 19.9s (19.8-20.7) | 18.2s (17.6-19.3) | 0.4s (0.3-0.4) | 79 MB | 2.3, 1.9, 1.8 |
+| 32,559 | 897,000 | 1,211 | 2,631,361 | 159.1s (154.7-169.1) | 3.9s (3.7-4.2) | 20.6s (16.6-22.5) | 26.2s (24.8-27.5) | 21.6s (20.7-22.1) | 0.4s (0.4-0.4) | 204 MB | 2.6, 3.4, 2.9 |
+| 106,659 | 2,990,000 | 4,038 | 8,695,199 | 720.3s | 7.4s | 35.6s | 65.7s | 47.7s | 0.6s | 584 MB | 4.4 |
 
-## Daily run breakdown
+### Peak memory (max RSS) per stage
+
+| opportunities | generate | load | dbt full build | daily run | dbt full refresh | report |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,001 | 52 MB | 149 MB | 344 MB | 377 MB | 365 MB | 82 MB |
+| 10,086 | 63 MB | 520 MB | 579 MB | 752 MB | 684 MB | 85 MB |
+| 32,559 | 90 MB | 967 MB | 1,160 MB | 1,366 MB | 1,191 MB | 91 MB |
+| 106,659 | 180 MB | 1,582 MB | 3,372 MB | 3,692 MB | 3,437 MB | 178 MB |
+
+### Daily run breakdown (first run)
 
 | opportunities | member rows delivered | reached touches | checkpoint | load | dbt build | slowest nodes in the daily run |
 |---:|---:|---:|---:|---:|---:|---|
-| 1,001 | 1,882 | 1,882 | 0.1s | 0.3s | 10.8s | int_markov_campaign_weights 0.3s, snp_opportunities 0.3s, snp_campaigns 0.2s, int_campaign_touches 0.2s |
-| 10,086 | 17,392 | 17,392 | 0.3s | 1.6s | 12.7s | int_markov_campaign_weights 1.3s, int_campaign_touches 0.5s, int_attribution__linear 0.4s, int_attribution__time_decay 0.4s |
-| 106,659 | 146,089 | 146,089 | 1.4s | 13.2s | 25.3s | int_markov_campaign_weights 11.4s, int_campaign_touches 1.7s, fct_campaign_funnel 0.9s, dbt_utils_accepted_range_int_lead_journeys_path_length__1 (test) 0.8s |
+| 1,001 | 1,882 | 1,882 | 0.1s | 0.3s | 18.0s | int_markov_campaign_weights 0.9s, snp_opportunities 0.5s, int_campaign_touches 0.4s, fct_attribution_u_shaped 0.3s |
+| 10,086 | 17,392 | 17,392 | 0.4s | 1.1s | 17.5s | int_markov_campaign_weights 2.0s, int_campaign_touches 0.7s, snp_opportunities 0.5s, snp_campaigns 0.4s |
+| 32,559 | 43,502 | 43,502 | 0.7s | 2.3s | 23.0s | int_markov_campaign_weights 5.4s, int_campaign_touches 1.6s, snp_opportunities 0.8s, fct_attribution_journey_accuracy 0.7s |
+| 106,659 | 146,089 | 146,089 | 2.8s | 9.2s | 51.1s | int_markov_campaign_weights 25.9s, int_campaign_touches 3.8s, fct_attribution_journey_accuracy 2.3s, fct_campaign_funnel 1.9s |
 
-## Slowest nodes, full build
+### Slowest nodes, full build (first run)
 
-- 1,001 opportunities: int_markov_campaign_weights 0.3s, int_campaign_touches 0.2s, fct_campaign_attribution_roi 0.2s, channel_mapping 0.2s, opportunity_stage_probabilities 0.2s, fct_attribution_u_shaped 0.2s
-- 10,086 opportunities: int_markov_campaign_weights 1.0s, int_campaign_touches 0.2s, fct_campaign_funnel 0.2s, channel_mapping 0.2s, opportunity_stage_probabilities 0.2s, source_not_null_raw_raw_campaign_members_campaign_member_id (test) 0.1s
-- 106,659 opportunities: int_markov_campaign_weights 12.7s, dbt_utils_accepted_range_int_lead_journeys_path_length__1 (test) 0.9s, fct_campaign_funnel 0.9s, int_campaign_touches 0.8s, unique_int_lead_journeys_lead_id (test) 0.8s, fct_attribution_credits 0.4s
+- 1,001 opportunities: int_markov_campaign_weights 1.1s, int_campaign_touches 0.5s, fct_attribution_last_touch 0.4s, fct_attribution_markov 0.4s, fct_attribution_time_decay 0.4s, snp_opportunities 0.3s
+- 10,086 opportunities: int_markov_campaign_weights 1.6s, int_campaign_touches 0.4s, channel_mapping 0.3s, opportunity_stage_probabilities 0.3s, dbt_utils_source_unique_combination_of_columns_simulation_sim_opportunity_truth_opportunity_id__campaign_id (test) 0.2s, snp_opportunities 0.2s
+- 32,559 opportunities: int_markov_campaign_weights 3.2s, int_campaign_touches 0.5s, fct_campaign_attribution_roi 0.5s, fct_campaign_funnel 0.3s, dbt_utils_accepted_range_int_lead_journeys_path_length__1 (test) 0.2s, fct_attribution_credits 0.2s
+- 106,659 opportunities: int_markov_campaign_weights 17.8s, int_campaign_touches 1.0s, fct_campaign_funnel 0.9s, dbt_utils_accepted_range_int_lead_journeys_path_length__1 (test) 0.9s, unique_int_lead_journeys_lead_id (test) 0.8s, fct_attribution_credits 0.8s

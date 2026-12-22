@@ -17,6 +17,7 @@ import os
 import sys
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -26,20 +27,31 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:  # `streamlit run` does not install the package
     sys.path.insert(0, str(REPO_ROOT))
 
-from campaign_attribution.dashboard_data import MODEL_LABELS, Warehouse  # noqa: E402
+from campaign_attribution.dashboard_data import (  # noqa: E402
+    MIN_DEALS_FOR_INTERVAL,
+    MODEL_LABELS,
+    TRUTH_LABELS,
+    Warehouse,
+)
 from campaign_attribution.whatif import whatif_warehouse  # noqa: E402
 
 # Palette: the validated reference palette (dataviz skill), the same steps
-# as the static report. Light / dark steps are chosen from the active theme.
+# as the static report, for the data marks only. Text, grid and axes are
+# left to Streamlit's Plotly theme, which styles them in the browser for the
+# theme actually shown: Streamlit cannot always tell the server which theme
+# that is (st.context.theme is unreliable on first load), so a wrong guess
+# here must never make text unreadable. "ref" marks a reference (the true
+# share, zero lines) in a grey that reads on both backgrounds; "ring" is the
+# surface-coloured outline around markers.
 PALETTE = {
     "light": {
         "series1": "#257de0", "series2": "#f47230", "pos": "#257de0", "neg": "#ec4647",
-        "muted": "#c2c2c2", "grid": "#e7e7e7", "ink": "#191919", "ink2": "#666666",
+        "muted": "#c2c2c2", "ref": "#808080", "ring": "#ffffff",
         "seq": ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"],
     },
     "dark": {
         "series1": "#338ced", "series2": "#e76624", "pos": "#338ced", "neg": "#eb6263",
-        "muted": "#5c5c5c", "grid": "#303030", "ink": "#efefef", "ink2": "#9c9c9c",
+        "muted": "#5c5c5c", "ref": "#8c8c8c", "ring": "#0e1117",
         "seq": ["#0e3d7e", "#1757ac", "#2370cd", "#338ced", "#6aabf1", "#9dc8f7", "#cce3fd"],
     },
 }  # fmt: skip
@@ -59,17 +71,23 @@ LIMITATIONS = """
   truth shows which rules happen to track causal effects *in this
   simulation*; it does not make any model a causal estimate. Causal claims
   need experiments (holdouts, geo tests) or quasi-experimental designs.
-* **The simulation's assumptions shape the scores.** A lead's progress
-  is decided stage by stage, so the touches just before a stage tend to
-  be the ones that tipped it, which favours last-touch-like rules. That
-  held in every alternative tried (cumulative instead of independent
-  touch effects, weaker or stronger effects, more tracking loss, longer
-  or shorter sales cycles; `make sensitivity`): the simulation is
-  predictable in that sense. The ranking is a property of this
-  generator, not evidence about real buyers.
+* **The simulation's assumptions shape the scores.** In the default world
+  strong channels sit late in journeys and the touch that tips a lead over
+  is the last one before the opportunity, which favours last-touch-like
+  rules. Controlled experiments that change either move the winner:
+  linear wins when touches are equally effective, first touch when first
+  touches carry the effect (`make experiments`, README). The ranking is a
+  property of this generator, not evidence about real buyers.
+* **The definition of truth matters.** Leave-one-out credits every
+  campaign whose removal would lose the deal; Shapley splits a deal's
+  joint effect evenly; "acquisition necessary" assumes no lead, and so no
+  later touch, without the campaign that acquired it. The best model
+  changes with the definition (*Overview*).
 * **Uncertainty.** Point estimates hide sampling noise; see the
-  *Uncertainty* tab (bootstrap intervals and repeated simulations) before
-  acting on small differences between campaigns.
+  *Uncertainty* tab before acting on small differences between campaigns.
+  The 90% intervals are narrower than they claim: in a coverage study
+  they contained the expected credit 74-82% of the time, and about half
+  the time for campaigns with fewer than 10 credited deals (flagged).
 * **Budget what-ifs** assume pipeline ~ budget ^ elasticity; the
   absolute projections depend on that assumption, the comparison between
   decision models is the useful part.
@@ -94,9 +112,12 @@ def _dbt_vars() -> dict:
 
 
 def _theme() -> dict:
-    kind = "light"
-    with contextlib.suppress(AttributeError):  # older Streamlit has no st.context.theme
-        kind = st.context.theme.type or "light"
+    # A configured theme wins: st.context.theme can report "light" on the
+    # first run of a dark session. Only the marks' shades depend on this.
+    kind = st.get_option("theme.base")
+    if not kind:
+        with contextlib.suppress(AttributeError):  # older Streamlit has no st.context.theme
+            kind = st.context.theme.type
     return PALETTE["dark" if kind == "dark" else "light"]
 
 
@@ -113,7 +134,17 @@ def _version(db: Path) -> tuple:
 
 
 def load(db: Path, what: str, *args):
-    return _load(str(db), _version(db), what, *args)
+    try:
+        return _load(str(db), _version(db), what, *args)
+    except duckdb.IOException as err:
+        if "lock" not in str(err).lower():
+            raise
+        # DuckDB locks the file per process: a pipeline run is writing it.
+        st.warning(
+            f"`{db.name}` is being written by another process (a pipeline run). "
+            "Reload the page when it has finished; nothing is cached until then."
+        )
+        st.stop()
 
 
 def whatif(db: Path, **vars_) -> Path:
@@ -125,18 +156,19 @@ def style(fig: go.Figure, c: dict, *, height: int = 420, x_pct: bool = False) ->
     fig.update_layout(
         height=height,
         margin={"l": 10, "r": 10, "t": 30, "b": 10},
-        font={"color": c["ink"], "size": 13},
-        plot_bgcolor="rgba(0,0,0,0)",
-        paper_bgcolor="rgba(0,0,0,0)",
+        font={"size": 13},
         legend={"orientation": "h", "y": 1.08, "x": 0},
         hoverlabel={"font_size": 13},
         barcornerradius=4,
     )
-    fig.update_xaxes(gridcolor=c["grid"], zerolinecolor=c["muted"], tickfont_color=c["ink2"])
-    fig.update_yaxes(gridcolor=c["grid"], zerolinecolor=c["muted"], tickfont_color=c["ink2"])
     if x_pct:
         fig.update_xaxes(tickformat=".0%")
     return fig
+
+
+def dot(c: dict, size: int) -> dict:
+    """A series marker with a surface-coloured ring (separates overlaps)."""
+    return {"size": size, "color": c["series1"], "line": {"width": 2, "color": c["ring"]}}
 
 
 def chart(fig: go.Figure, key: str) -> None:
@@ -148,7 +180,9 @@ def _column_config(df: pd.DataFrame) -> dict:
     config = {}
     for col in df.columns:
         label = col.replace("_usd", "").replace("_", " ")
-        if col.endswith("_usd") or col == "budget_usd":
+        if "rank" in col.split("_") and pd.api.types.is_numeric_dtype(df[col]):
+            config[col] = st.column_config.NumberColumn(label, format="%d")  # not rank_p05 = 300%
+        elif col.endswith("_usd") or col == "budget_usd":
             config[col] = st.column_config.NumberColumn(label, format="dollar")
         elif set(col.split("_")) & {"roi", "share", "rate", "tvd", "frac", "p05", "p95"}:
             config[col] = st.column_config.NumberColumn(label, format="percent")
@@ -179,12 +213,32 @@ def usd(x: float) -> str:
 # ---------------------------------------------------------------------------
 
 
+GLOSSARY = """
+**Five numbers that are easy to confuse**
+
+* **Pipeline**: the amount of every opportunity created. Observed in the CRM.
+* **Attributed (credited) pipeline**: that pipeline divided among campaigns
+  by an attribution model. A rule, not a measurement: it changes with the
+  model, and always adds up to the pipeline of deals with a campaign touch.
+* **Won revenue**: amounts of opportunities closed won. Realised.
+* **Expected-revenue ROI**: a campaign's credited won revenue plus its open
+  pipeline x stage win probability, over its budget, minus 1. An estimate
+  built on the credit, so it inherits the model's choices.
+* **Incremental pipeline**: the pipeline that would not exist without the
+  campaign, from the simulation's replays. Causal. Real CRM data never
+  shows it; a holdout test estimates it.
+
+Attribution answers "which campaigns touched the deals we won?", not
+"which campaigns caused them?". Only the last one is causal.
+"""
+
+
 def overview(db: Path, c: dict) -> None:
     h = load(db, "headline")
     cols = st.columns(5)
     cols[0].metric("Opportunities", f"{h['opportunities']:,.0f}", help=f"As of {h['as_of']}")
-    cols[1].metric("Pipeline", usd(h["pipeline_usd"]))
-    cols[2].metric("Won revenue", usd(h["won_usd"]))
+    cols[1].metric("Pipeline", usd(h["pipeline_usd"]), help="Amount of every opportunity created.")
+    cols[2].metric("Won revenue", usd(h["won_usd"]), help="Realised: closed-won amounts.")
     cols[3].metric("Campaign budget", usd(h["budget_usd"]))
     cols[4].metric(
         "Unattributed pipeline",
@@ -192,39 +246,95 @@ def overview(db: Path, c: dict) -> None:
         help="Pipeline from opportunities with no recorded campaign touch before the "
         "attribution cutoff (outbound, direct, or lost tracking). No model can credit it.",
     )
+    inc = load(db, "incrementality")
+    if inc:
+        cols = st.columns(5)
+        cols[0].metric(
+            "Incremental pipeline (simulated)",
+            usd(inc["shapley_usd"]),
+            help="Pipeline the campaigns caused: each deal's pipeline minus what the lead "
+            "would have produced untouched, from the simulation's replays (Shapley). "
+            "Real CRM data cannot show this.",
+        )
+        cols[1].metric(
+            "Credited but not incremental",
+            f"{inc['credited_not_incremental_share']:.0%}",
+            help="Share of the pipeline every model credits to campaigns that those leads "
+            "would have produced without any campaign. The same for every model: each one "
+            "credits all of a touched deal.",
+        )
+    with st.expander("How to read these numbers"):
+        st.markdown(GLOSSARY)
+
     ev = load(db, "evaluation")
     if ev.empty:
         st.info("No ground truth loaded: model accuracy needs the simulation table.")
         return
-    best = ev.iloc[0]
     st.subheader("Which attribution model tracks the true causal effects best?")
-    st.caption(
-        f"Share error = total variation distance between each model's campaign shares of "
-        f"credited pipeline and the campaigns' shares of TRUE incremental pipeline "
-        f"(simulation only). Lower is better. Best here: **{best['model']}** "
-        f"({best['share_error_tvd']:.0%} of pipeline credit misallocated)."
+    col1, col2 = st.columns(2)
+    truth_basis = (
+        col1.segmented_control(
+            "Truth",
+            list(TRUTH_LABELS),
+            default="leave_one_out",
+            format_func=TRUTH_LABELS.get,
+            key="truth_basis",
+            help="Leave-one-out: what each campaign's removal would lose (joint effects counted "
+            "for every campaign involved). Shapley: each deal's effect split fairly between its "
+            "campaigns. Acquisition necessary: without the campaign that acquired a lead there "
+            "is no lead, so it shares in everything after it.",
+        )
+        or "leave_one_out"
     )
-    ev = ev.sort_values("share_error_tvd", ascending=False)
+    metric_options = ["campaign"] if truth_basis == "leave_one_out" else ["campaign", "journey"]
+    metric = (
+        col2.segmented_control(
+            "Scored on",
+            metric_options,
+            default="campaign",
+            format_func={"campaign": "campaign totals", "journey": "each deal's split"}.get,
+            key="accuracy_metric",
+            help="Campaign totals let errors cancel out across deals. Each deal's split scores "
+            "how every opportunity is divided (Shapley truths only).",
+        )
+        or "campaign"
+    )
+    acc = load(db, "accuracy", truth_basis, metric)
+    if acc.empty:  # a warehouse built before these marts existed
+        acc = ev.rename(columns={"share_error_tvd": "error"})
+    best = acc[acc["attribution_model"].isin(MODEL_LABELS)].iloc[0]
+    st.caption(
+        ("Share error = how much of the credit goes to the wrong campaigns, comparing campaign "
+         "totals" if metric == "campaign" else
+         "Split error = for each opportunity, how much of its credit goes to the wrong "
+         "campaigns, weighted by pipeline")
+        + f" against the truth ({TRUTH_LABELS[truth_basis]}, simulation only). Lower is "
+        f"better. Best here: **{best['model']}** ({best['error']:.0%}). The best model "
+        "changes with the definition of truth and the scoring: no choice here is neutral."
+    )  # fmt: skip
+    acc = acc.sort_values("error", ascending=False)
+    colors = [
+        c["muted"] if m not in MODEL_LABELS else c["series1"] for m in acc["attribution_model"]
+    ]
     fig = go.Figure(
         go.Bar(
-            x=ev["share_error_tvd"],
-            y=ev["model"],
+            x=acc["error"],
+            y=acc["model"],
             orientation="h",
-            marker_color=c["series1"],
-            customdata=ev[["rank_correlation", "top5_overlap"]],
-            hovertemplate="<b>%{y}</b><br>share error %{x:.1%}<br>"
-            "rank correlation %{customdata[0]:.2f}<br>top-5 overlap %{customdata[1]:.0f}"
-            "<extra></extra>",
+            marker_color=colors,
+            hovertemplate="<b>%{y}</b><br>error %{x:.1%}<extra></extra>",
             texttemplate="%{x:.0%}",
             textposition="outside",
         )
     )
-    st.plotly_chart(style(fig, c, height=330, x_pct=True), "acc")
+    chart(style(fig, c, height=360, x_pct=True), "acc")
     with st.expander("Table view"):
-        table(
-            ev[["model", "share_error_tvd", "rank_correlation", "top5_overlap",
-                "most_overcredited_campaign", "most_undercredited_campaign"]]
-        )  # fmt: skip
+        table(acc.drop(columns=["attribution_model"]))
+        if truth_basis == "leave_one_out" and metric == "campaign":
+            table(
+                ev[["model", "share_error_tvd", "rank_correlation", "top5_overlap",
+                    "most_overcredited_campaign", "most_undercredited_campaign"]]
+            )  # fmt: skip
 
 
 def compare_models(db: Path, c: dict, model: str) -> None:
@@ -270,7 +380,7 @@ def compare_models(db: Path, c: dict, model: str) -> None:
             ),
             go.Scatter(
                 x=t["true_pipeline_share"], y=t["credited_pipeline_share"], mode="markers",
-                marker={"size": 10, "color": c["series1"], "line": {"width": 2, "color": "white"}},
+                marker=dot(c, 10),
                 text=t["campaign_name"], showlegend=False,
                 hovertemplate="<b>%{text}</b><br>true %{x:.1%}<br>credited %{y:.1%}<extra></extra>",
             ),
@@ -313,7 +423,7 @@ def roi_rankings(db: Path, c: dict, model: str) -> None:
     fig = go.Figure(
         go.Scatter(
             x=r["credited_pipeline_usd"], y=r["credited_won_revenue_usd"], mode="markers",
-            marker={"size": 10, "color": c["series1"], "line": {"width": 2, "color": "white"}},
+            marker=dot(c, 10),
             text=r["campaign_name"],
             hovertemplate="<b>%{text}</b><br>pipeline $%{x:,.0f}<br>won $%{y:,.0f}<extra></extra>",
         )
@@ -367,11 +477,11 @@ def model_dependent(db: Path, c: dict, model: str) -> None:
     fig.add_trace(
         go.Scatter(
             x=mine["expected_revenue_roi"], y=mine["campaign_name"], mode="markers",
-            marker={"size": 11, "color": c["series1"], "line": {"width": 2, "color": "white"}},
+            marker=dot(c, 11),
             name=MODEL_LABELS[model], hovertemplate="%{y}<br>ROI %{x:.0%}<extra></extra>",
         )
     )  # fmt: skip
-    fig.add_vline(x=0, line_color=c["ink2"], line_width=1)
+    fig.add_vline(x=0, line_color=c["ref"], line_width=1)
     chart(style(fig, c, height=max(360, 28 * len(dep)), x_pct=True), "dep")
     with st.expander("Table view"):
         table(
@@ -412,12 +522,12 @@ def channels(db: Path, c: dict, model: str) -> None:
             ),
             go.Scatter(
                 x=truth["true_share"], y=truth["dimension_value"], mode="markers",
-                marker={"size": 12, "symbol": "diamond", "color": c["ink"]}, name="true share",
+                marker={"size": 12, "symbol": "diamond", "color": c["ref"]}, name="true share",
                 hovertemplate="%{y}<br>true share %{x:.1%}<extra></extra>",
             ),
             go.Scatter(
                 x=mine["credited_share"], y=mine["dimension_value"], mode="markers",
-                marker={"size": 11, "color": c["series1"], "line": {"width": 2, "color": "white"}},
+                marker=dot(c, 11),
                 name=MODEL_LABELS[model], customdata=mine["credit_to_truth_ratio"],
                 hovertemplate="%{y}<br>credited %{x:.1%} (%{customdata:.2f}x truth)<extra></extra>",
             ),
@@ -487,7 +597,7 @@ def sensitivity(db: Path, c: dict, dbt_vars: dict) -> None:
         fig.add_trace(
             go.Scatter(
                 x=df["selected"], y=df["name"], mode="markers", name=f"{hl} days",
-                marker={"size": 10, "color": c["series1"], "line": {"width": 2, "color": "white"}},
+                marker=dot(c, 10),
                 hovertemplate="%{y}<br>%{x:.1%}<extra></extra>",
             )
         )  # fmt: skip
@@ -628,7 +738,7 @@ def campaign_detail(db: Path, c: dict) -> None:
         t = truth[truth["campaign_id"] == cid]["true_pipeline_share"]
         if len(t):
             fig.add_vline(
-                x=float(t.iloc[0]), line_dash="dot", line_color=c["ink"],
+                x=float(t.iloc[0]), line_dash="dot", line_color=c["ref"],
                 annotation_text=f"true share {float(t.iloc[0]):.1%}",
             )  # fmt: skip
     chart(style(fig, c, height=330, x_pct=True), "detail")
@@ -662,13 +772,18 @@ def uncertainty(db: Path, c: dict, model: str) -> None:
     if not roi_boot.empty:
         st.subheader(f"Expected-revenue ROI with 90% bootstrap intervals: {MODEL_LABELS[model]}")
         st.caption(
-            "Opportunities resampled with replacement (Markov refit per resample). The interval "
-            "shows how much a campaign's ROI could move from sampling noise alone; overlapping "
-            "intervals mean the ranking between those campaigns is not established. "
-            "The hover also shows the share of resamples in which the campaign is profitable "
-            "(a bootstrap proportion, not a probability that the campaign IS profitable)."
+            "Leads resampled with replacement, each with its journey and deal (Markov refit "
+            "per resample). The interval shows how much a campaign's ROI could move from "
+            "sampling noise alone; overlapping intervals mean the ranking between those "
+            "campaigns is not established. It says nothing about whether the credit is "
+            "causal. The intervals are too narrow: in a coverage study a nominal 90% "
+            "interval held 68-76% of the time for ROI. Hollow points rest on fewer than "
+            f"{MIN_DEALS_FOR_INTERVAL} credited deals: read their intervals as a rough "
+            "guide only. The hover also shows the share of resamples in which the campaign "
+            "is profitable (a bootstrap proportion, not a probability that it IS profitable)."
         )
         b = roi_boot[roi_boot["attribution_model"] == model].sort_values("roi_point")
+        few = b["credited_opportunities"].fillna(0) < MIN_DEALS_FOR_INTERVAL
         fig = go.Figure(
             [
                 go.Scatter(
@@ -684,20 +799,29 @@ def uncertainty(db: Path, c: dict, model: str) -> None:
                 go.Scatter(
                     x=b["roi_point"], y=b["campaign_name"], mode="markers", name="point estimate",
                     marker={
-                        "size": 10, "color": c["series1"], "line": {"width": 2, "color": "white"}
+                        "size": 10,
+                        "color": ["rgba(0,0,0,0)" if f else c["series1"] for f in few],
+                        "line": {"width": 2, "color": c["series1"]},
                     },
-                    customdata=b[["roi_p05", "roi_p95", "boot_frac_roi_positive"]],
+                    customdata=b[["roi_p05", "roi_p95", "boot_frac_roi_positive",
+                                  "credited_opportunities"]],
                     hovertemplate="<b>%{y}</b><br>ROI %{x:.0%} (90% interval "
                     "%{customdata[0]:.0%} to %{customdata[1]:.0%})<br>ROI > 0 in "
-                    "%{customdata[2]:.0%} of resamples<extra></extra>",
+                    "%{customdata[2]:.0%} of resamples<br>%{customdata[3]} credited deals"
+                    "<extra></extra>",
                     showlegend=False,
                 ),
             ]
         )  # fmt: skip
-        fig.add_vline(x=0, line_color=c["ink2"], line_width=1)
+        fig.add_vline(x=0, line_color=c["ref"], line_width=1)
         chart(style(fig, c, height=max(420, 20 * len(b)), x_pct=True), "boot")
+        if few.any():
+            st.caption(
+                f"{int(few.sum())} of {len(b)} campaigns have fewer than "
+                f"{MIN_DEALS_FOR_INTERVAL} credited deals under {MODEL_LABELS[model]}."
+            )
         with st.expander("Table view"):
-            table(b)
+            table(b.assign(few_deals=few))
     stab = load(db, "stability")
     if not stab.empty:
         st.subheader("Ranking stability across repeated simulations")

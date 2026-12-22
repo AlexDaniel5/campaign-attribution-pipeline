@@ -51,6 +51,59 @@ models:
                 min_value: 0
                 max_value: 1.000001
 
+  - name: fct_attribution_journey_accuracy
+    description: >
+      SIMULATION ONLY. Within-journey accuracy of each model's credit split:
+      pipeline-weighted mean total variation distance between the credit a
+      model gives the campaigns of an opportunity and the exact Shapley
+      split of that opportunity's true incremental pipeline. Complements
+      the campaign-level evaluation, where within-journey errors can cancel.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['truth_basis', 'attribution_model']
+    columns:
+      - name: journey_split_error
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1.000001
+      - name: credited_pipeline_not_incremental_share
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+
+  - name: fct_attribution_truth_sensitivity
+    description: >
+      SIMULATION ONLY. Share error and rank correlation of every model
+      against three definitions of a campaign's true contribution
+      (leave-one-out, Shapley, Shapley with the acquisition campaign
+      necessary). Shows how much the accuracy ranking depends on the
+      counterfactual assumption.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['truth_basis', 'attribution_model']
+    columns:
+      - name: truth_basis
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['leave_one_out', 'shapley', 'shapley_acquisition_gated']
+      - name: share_error_tvd
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1.000001
+
   - name: fct_attribution_model_evaluation
     description: >
       SIMULATION ONLY. Accuracy of each attribution model against the

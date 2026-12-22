@@ -27,7 +27,7 @@ from datetime import timedelta
 import duckdb
 import pytest
 
-from campaign_attribution.generator import simulate_world
+from campaign_attribution.generator import simulate_world, simulation_tables
 from campaign_attribution.pipeline import (
     CHECKPOINT_SCHEMA,
     REPO_ROOT,
@@ -346,7 +346,7 @@ def _first_delivery(world):
     from campaign_attribution.extract import render_extract
 
     data = render_extract(world, world.config.as_of)
-    data["sim_campaign_ground_truth"] = world.ground_truth
+    data.update(simulation_tables(world))
     return data
 
 

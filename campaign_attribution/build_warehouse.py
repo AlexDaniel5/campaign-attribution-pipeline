@@ -20,9 +20,9 @@ import time
 import duckdb
 
 from campaign_attribution.extract import render_extract
-from campaign_attribution.generator import simulate_world
+from campaign_attribution.generator import simulate_world, simulation_tables
 from campaign_attribution.loader import load_warehouse
-from campaign_attribution.profiles import GeneratorConfig
+from campaign_attribution.profiles import TOUCH_EFFECT_MODES, GeneratorConfig
 
 log = logging.getLogger("campaign_attribution")
 
@@ -52,7 +52,7 @@ def add_generator_args(parser: argparse.ArgumentParser) -> None:
         )
     parser.add_argument(
         "--touch-effect-mode",
-        choices=["independent", "cumulative"],
+        choices=TOUCH_EFFECT_MODES,
         default=defaults.touch_effect_mode,
         help="How touches combine to move a lead through the funnel (see profiles.py).",
     )
@@ -108,7 +108,7 @@ def main() -> None:
     started = time.perf_counter()
     world = simulate_world(cfg)
     data = render_extract(world, cfg.as_of)
-    data["sim_campaign_ground_truth"] = world.ground_truth
+    data.update(simulation_tables(world))
     log.info("simulation finished in %.1fs", time.perf_counter() - started)
 
     con = duckdb.connect(args.db)

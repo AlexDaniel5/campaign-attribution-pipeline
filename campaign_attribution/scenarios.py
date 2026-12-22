@@ -17,7 +17,8 @@ meets:
           campaign; a campaign budget fixed (last_modified bumped); a closed
           deal's amount fixed WITHOUT bumping last_modified (silent)
   day  5  missed: the file does not arrive (delivered later as a backfill)
-  day  6  ordinary
+  day  6  ordinary, but the feed now has a hole (day 5): every run warns
+          (feed_continuity) until the backfill closes it
   day  7  upstream schema change: raw_opportunities.amount_usd renamed to
           amount -> the load fails, nothing is written; the corrected file
           is re-delivered and succeeds
@@ -62,7 +63,7 @@ from campaign_attribution.build_warehouse import (
     configure_logging,
 )
 from campaign_attribution.extract import render_extract
-from campaign_attribution.generator import World, simulate_world
+from campaign_attribution.generator import World, simulate_world, simulation_tables
 from campaign_attribution.loader import load_extract
 from campaign_attribution.pipeline import (
     FEED_TABLE,
@@ -158,12 +159,8 @@ class CrmFeed:
             if start <= d:
                 data[table] = [r for r in data[table] if r[key] != value]
         if d == self.world.config.as_of:
-            data["sim_campaign_ground_truth"] = self.world.ground_truth
+            data.update(simulation_tables(self.world))
         return data
-
-
-def _at(d: date, hour: int = 6) -> datetime:
-    return datetime.combine(d + timedelta(days=1), time(hour))
 
 
 def run_scenarios(
@@ -179,6 +176,8 @@ def run_scenarios(
     def deliver(i: int, label: str, data: Rows, *, expect: str = "success", **kw: Any) -> Step:
         step = Step(i, label, expect)
         before = state_digest(db_path) if expect == "failed" else None
+        # Each day's member feed starts after the previous business day.
+        kw.setdefault("feed_since", day[i - 1] if i else None)
         delivery = Delivery(day[i], data, label=label, **kw)
         step.summary = pipeline.process(delivery, raise_on_failure=False)
         if before is not None:

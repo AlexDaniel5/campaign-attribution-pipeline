@@ -1,11 +1,11 @@
-# Pipeline run 01e340313d6b - unknown campaign id (dbt fails) extract 2026-10-23: FAILED
+# Pipeline run 45471d63b582 - unknown campaign id (dbt fails) extract 2026-10-23: FAILED
 
 **Error:** dbt build failed (2 nodes: relationships_stg_campaign_members_campaign_id__campaign_id__ref_stg_campaigns_, relationships_int_campaign_touches_campaign_id__campaign_id__ref_stg_campaigns_)
 
 **Rolled back:** the warehouse was restored to its state before this delivery (checkpointed tables restored, this load's feed rows and quarantined rows deleted, models rebuilt). Fix the cause and deliver the extract again.
 
 ## Load
-- loaded at 2026-10-24 06:00:00 (load id 01e340313d6b)
+- loaded at 2026-10-24 06:00:00 (load id 45471d63b582)
 - raw_campaigns: 30 rows
 - raw_leads: 19,935 rows
 - raw_contacts: 737 rows
@@ -15,12 +15,12 @@
 
 ## Execution
 - checkpoint: 0.1s
-- load: 0.2s
+- load: 0.3s
 - dbt: 5.3s
-- rollback: 4.4s
+- rollback: 4.6s
 - dbt as_of_date: 2026-10-23
-- dbt nodes: fail=2, pass=78, skipped=211, success=11
-- slowest nodes: snp_campaigns (0.23s), snp_opportunities (0.20s), int_campaign_touches (0.14s), fct_opportunity_history (0.10s), stg_campaigns (0.09s)
+- dbt nodes: fail=2, pass=81, skipped=223, success=11
+- slowest nodes: stg_campaign_members (0.29s), stg_contacts (0.28s), 79be740dc6 (0.25s), d87b7fbe8d (0.25s), snp_campaigns (0.22s)
 
 ## Failures
 - **test.campaign_attribution.relationships_stg_campaign_members_campaign_id__campaign_id__ref_stg_campaigns_.ee5fd7096a** (fail, models/staging/_staging.yml): Got 1 result, configured to fail if != 0

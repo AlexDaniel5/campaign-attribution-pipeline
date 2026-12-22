@@ -22,6 +22,19 @@ MODEL_LABELS = {
     "w_shaped": "W-shaped",
     "markov": "Markov",
 }
+# Not a model: credits pipeline by budget share. A model that cannot beat
+# it is not using the journeys (fct_attribution_truth_sensitivity).
+REFERENCE_LABELS = {"baseline_budget_share": "Budget share (reference)"}
+
+TRUTH_LABELS = {
+    "leave_one_out": "Leave-one-out",
+    "shapley": "Shapley",
+    "shapley_acquisition_gated": "Shapley, acquisition necessary",
+}
+
+# Intervals from fewer credited deals than this are flagged (the coverage
+# study, campaign_attribution.calibration, shows they are much too narrow).
+MIN_DEALS_FOR_INTERVAL = 10
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,54 @@ class Warehouse:
             "budget_usd": float(budget["budget"]),
             "as_of": as_of["d"],
         }
+
+    def incrementality(self) -> dict[str, float] | None:
+        """Total pipeline vs the part campaigns truly caused (simulation only)."""
+        if not self.has("marts", "fct_attribution_journey_accuracy"):
+            return None
+        row = self.q(
+            "select sum(shapley_pipeline_usd) as shapley, "
+            "sum(shapley_pipeline_acquisition_gated_usd) as gated "
+            "from simulation.sim_campaign_ground_truth"
+        ).iloc[0]
+        not_incremental = self.q(
+            "select max(credited_pipeline_not_incremental_share) as s "
+            "from marts.fct_attribution_journey_accuracy where truth_basis = 'shapley'"
+        ).iloc[0]
+        return {
+            "shapley_usd": float(row["shapley"] or 0),
+            "gated_usd": float(row["gated"] or 0),
+            "credited_not_incremental_share": float(not_incremental["s"] or 0),
+        }
+
+    def accuracy(self, truth_basis: str, metric: str) -> pd.DataFrame:
+        """Every model's error against one definition of the truth.
+
+        metric "campaign": share error over campaign totals
+        (fct_attribution_truth_sensitivity); "journey": each deal's split
+        against its true split (fct_attribution_journey_accuracy, Shapley
+        bases only). Column ``error`` either way.
+        """
+        if metric == "journey":
+            if not self.has("marts", "fct_attribution_journey_accuracy"):
+                return pd.DataFrame()
+            df = self.q(
+                "select attribution_model, journey_split_error as error, accuracy_rank, "
+                "opportunities_scored from marts.fct_attribution_journey_accuracy "
+                "where truth_basis = ? order by accuracy_rank",
+                [truth_basis],
+            )
+        else:
+            if not self.has("marts", "fct_attribution_truth_sensitivity"):
+                return pd.DataFrame()
+            df = self.q(
+                "select attribution_model, share_error_tvd as error, rank_correlation, "
+                "accuracy_rank from marts.fct_attribution_truth_sensitivity "
+                "where truth_basis = ? order by accuracy_rank",
+                [truth_basis],
+            )
+        df["model"] = df["attribution_model"].map({**MODEL_LABELS, **REFERENCE_LABELS})
+        return df
 
     def evaluation(self) -> pd.DataFrame:
         if not self.has("marts", "fct_attribution_model_evaluation"):

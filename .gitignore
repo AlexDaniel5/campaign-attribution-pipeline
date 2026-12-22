@@ -8,6 +8,7 @@ __pycache__/
 # DuckDB warehouse (generated artifact, never committed)
 *.duckdb
 *.duckdb.wal
+*.duckdb.lock
 
 # dbt
 target/

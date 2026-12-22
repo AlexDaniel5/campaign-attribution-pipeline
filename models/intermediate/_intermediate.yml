@@ -263,6 +263,29 @@ unit_tests:
       rows:
         - {campaign_member_id: 9, member_status: Registered, _extract_date: '2026-05-02', _load_id: 'backfill-0502'}
 
+  - name: campaign_touches_same_day_versions_resolve_by_file_order
+    description: >
+      Full build. last_modified_date is a date, so two versions changed on
+      the same day tie on it. Within one delivery the change listed later
+      in the file wins (_load_row): member 1 was registered then attended
+      (Attended wins), member 2's rows arrive in the opposite order
+      (Registered wins), proving the file position decides, not the value.
+    model: int_campaign_touches
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('stg_campaign_members')
+        rows:
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Registered, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-01', _loaded_at: '2026-05-02 06:00:00', _load_row: 0}
+          - {campaign_member_id: 1, campaign_id: 1, lead_id: 10, member_status: Attended, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-01', _loaded_at: '2026-05-02 06:00:00', _load_row: 1}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 20, member_status: Attended, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-01', _loaded_at: '2026-05-02 06:00:00', _load_row: 2}
+          - {campaign_member_id: 2, campaign_id: 2, lead_id: 20, member_status: Registered, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-01', _loaded_at: '2026-05-02 06:00:00', _load_row: 3}
+    expect:
+      rows:
+        - {campaign_member_id: 1, member_status: Attended}
+        - {campaign_member_id: 2, member_status: Registered}
+
   - name: opportunity_touches_cut_at_opportunity_creation
     description: >
       Default cutoff (opportunity_created). Opp 1 was created 2026-03-10:

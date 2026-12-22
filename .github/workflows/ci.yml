@@ -53,7 +53,7 @@ jobs:
       fail-fast: false
       matrix:
         # dbt-duckdb requires Python >= 3.11.
-        python-version: ['3.11', '3.12', '3.13']
+        python-version: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -91,8 +91,14 @@ jobs:
       - name: pytest (generator, extracts, loader, Markov, pipeline)
         run: python -m pytest
 
-      - name: pytest integration (pipeline, production scenarios, dashboard)
+      - name: pytest integration (pipeline, failure drills, adversarial ingestion, research, dashboard)
         run: python -m pytest -m integration
+
+      # Small, but with the benchmark's own checks: every delivered member row
+      # reaches the incremental model, and two runs produce identical data.
+      - name: Benchmark validation (1k opportunities, 2 runs)
+        if: matrix.python-version == '3.12'
+        run: python -m campaign_attribution.benchmark --sizes 1000 --repeats 2 --out target/benchmarks
 
       - name: Analyses and HTML report
         if: matrix.python-version == '3.12'
@@ -115,4 +121,5 @@ jobs:
             target/catalog.json
             target/report/
             target/analysis/
+            target/benchmarks/
           retention-days: 14
