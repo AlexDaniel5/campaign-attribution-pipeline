@@ -17,5 +17,6 @@ select
     cast(created_date as date) as created_date,
     cast(last_modified_date as date) as last_modified_date,
     _extract_date,
-    _loaded_at
+    _loaded_at,
+    _load_id
 from source

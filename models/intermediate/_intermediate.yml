@@ -3,11 +3,12 @@ version: 2
 models:
   - name: int_campaign_touches
     description: >
-      One row per campaign touch: the latest delivered version of each
-      campaign_member_id. Incremental (delete+insert); reprocesses the
-      extracts within var('touch_lookback_days') of the newest one already
-      loaded, so late arrivals, status updates and duplicate deliveries
-      are handled, and re-runs are idempotent.
+      One row per campaign touch: the latest version (by last_modified_date)
+      of each campaign_member_id. Incremental (delete+insert) with a
+      load-time watermark: reprocesses feed rows loaded within
+      var('touch_lookback_days') of the newest load already processed, so
+      late arrivals, backfilled files, updates, corrections, stale and
+      duplicate re-deliveries are handled, and re-runs are idempotent.
     columns:
       - name: campaign_member_id
         data_tests:
@@ -149,10 +150,10 @@ unit_tests:
 
   - name: campaign_touches_incremental_processes_only_new_extracts
     description: >
-      Incremental run. The table already holds the 2026-05-31 extract.
-      Only extracts on or after 2026-05-31 - 3 days are read, so the
-      2026-04-30 version of member 4 is not reprocessed; the new extract
-      brings an update to member 1 and a late-arriving member 5.
+      Incremental run. The newest load already processed was at
+      2026-05-31 06:00. Only feed rows loaded on or after that minus 3 days
+      are read, so the 2026-04-30 load (member 4) is not reprocessed; the
+      new load brings an update to member 1 and a late-arriving member 5.
     model: int_campaign_touches
     overrides:
       macros:
@@ -174,7 +175,9 @@ unit_tests:
               cast(null as date) as created_date,
               cast(null as date) as last_modified_date,
               cast(null as bigint) as sync_lag_days,
-              cast(_extract_date as date) as _extract_date
+              cast(_extract_date as date) as _extract_date,
+              cast(_extract_date || ' 06:00:00' as timestamp) as _loaded_at,
+              'load-' || _extract_date as _load_id
           from (values (1, 'Registered', '2026-05-31'), (4, 'Clicked', '2026-04-30'))
               as t (campaign_member_id, member_status, _extract_date)
       - input: ref('stg_campaign_members')
@@ -213,13 +216,52 @@ unit_tests:
               date '2026-04-10' as created_date,
               date '2026-04-22' as last_modified_date,
               cast(12 as bigint) as sync_lag_days,
-              date '2026-04-30' as _extract_date
+              date '2026-04-30' as _extract_date,
+              timestamp '2026-04-30 06:00:00' as _loaded_at,
+              'load-0430' as _load_id
       - input: ref('stg_campaign_members')
         rows:
           - {campaign_member_id: 1, campaign_id: 7, lead_id: 70, member_status: Registered, touch_date: '2026-04-10', created_date: '2026-04-10', last_modified_date: '2026-04-11', _extract_date: '2026-05-31', _loaded_at: '2026-05-31 06:00:00'}
     expect:
       rows:
         - {campaign_member_id: 1, member_status: Attended, last_modified_date: '2026-04-22', _extract_date: '2026-04-30'}
+
+  - name: campaign_touches_pick_up_backfilled_file
+    description: >
+      Incremental run. The newest load processed was at 2026-06-30 06:00. A
+      missed delivery for business date 2026-05-02 is re-sent and loaded on
+      2026-07-01: its _extract_date is two months old (far outside a 3-day
+      window on business dates) but its load time is new, so member 9 is
+      processed. Member 8, loaded long ago, is not re-read.
+    model: int_campaign_touches
+    overrides:
+      macros:
+        is_incremental: true
+      vars:
+        touch_lookback_days: 3
+    given:
+      - input: this
+        format: sql
+        rows: |
+          select
+              8 as campaign_member_id,
+              8 as campaign_id,
+              80 as lead_id,
+              'Clicked' as member_status,
+              date '2026-03-01' as touch_date,
+              date '2026-03-01' as created_date,
+              date '2026-03-01' as last_modified_date,
+              cast(0 as bigint) as sync_lag_days,
+              date '2026-06-30' as _extract_date,
+              timestamp '2026-06-30 06:00:00' as _loaded_at,
+              'load-0630' as _load_id
+      - input: ref('stg_campaign_members')
+        rows:
+          - {campaign_member_id: 8, campaign_id: 8, lead_id: 80, member_status: Clicked, touch_date: '2026-03-01', created_date: '2026-03-01', last_modified_date: '2026-03-01', _extract_date: '2026-03-02', _loaded_at: '2026-03-02 06:00:00', _load_id: 'load-0302'}
+          - {campaign_member_id: 9, campaign_id: 9, lead_id: 90, member_status: Registered, touch_date: '2026-05-01', created_date: '2026-05-01', last_modified_date: '2026-05-01', _extract_date: '2026-05-02', _loaded_at: '2026-07-01 06:00:00', _load_id: 'backfill-0502'}
+    expect:
+      rows:
+        - {campaign_member_id: 9, member_status: Registered, _extract_date: '2026-05-02', _load_id: 'backfill-0502'}
 
   - name: opportunity_touches_cut_at_opportunity_creation
     description: >

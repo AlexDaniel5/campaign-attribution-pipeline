@@ -28,6 +28,29 @@ models:
           arguments:
             combination_of_columns: ['campaign_id', 'attribution_model']
 
+  - name: fct_attribution_bias
+    description: >
+      SIMULATION ONLY. Credited vs true incremental pipeline share per
+      channel, channel group and campaign type for every model: which kinds
+      of campaign each model systematically over- or under-credits.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ['dimension', 'dimension_value', 'attribution_model']
+    columns:
+      - name: dimension
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['channel', 'channel_group', 'campaign_type']
+      - name: credited_share
+        data_tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1.000001
+
   - name: fct_attribution_model_evaluation
     description: >
       SIMULATION ONLY. Accuracy of each attribution model against the

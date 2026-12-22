@@ -475,11 +475,8 @@ def section_channels(con) -> str:
     )
     truth = _q(
         con,
-        """
-        select c.channel, sum(g.true_incremental_pipeline_usd)
-            / sum(sum(g.true_incremental_pipeline_usd)) over () as share
-        from simulation.sim_campaign_ground_truth g
-        join staging.stg_campaigns c using (campaign_id) group by 1""",
+        "select distinct dimension_value as channel, true_share as share "
+        "from marts.fct_attribution_bias where dimension = 'channel'",
     )
     truth_share = {r["channel"]: r["share"] for r in truth}
     share = defaultdict(dict)

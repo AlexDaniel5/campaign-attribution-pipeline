@@ -81,3 +81,39 @@ def test_result_is_independent_of_journey_order():
         shuffled = journeys[:]
         random.Random(seed).shuffle(shuffled)
         assert removal_effects(shuffled) == expected
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_closed_form_matches_the_direct_method(seed):
+    """removal_effects (one matrix inversion) equals re-solving the chain
+    with each campaign removed, on random journeys with repeats and cycles."""
+    import random
+
+    from campaign_attribution.markov import removal_effects_reference
+
+    rng = random.Random(seed)
+    journeys = [
+        ([rng.randint(1, 15) for _ in range(rng.randint(1, 6))], rng.random() < 0.25)
+        for _ in range(600)
+    ]
+    fast, slow = removal_effects(journeys), removal_effects_reference(journeys)
+    assert fast.conversion_probability == pytest.approx(slow.conversion_probability, rel=1e-12)
+    assert fast.removal_effects == pytest.approx(slow.removal_effects, rel=1e-9, abs=1e-12)
+    assert fast.weights == pytest.approx(slow.weights, rel=1e-9, abs=1e-12)
+
+
+def test_hundreds_of_campaigns_are_fast():
+    """The direct method took ~2 minutes at 200 campaigns; the closed form
+    must handle a large campaign catalogue in well under a second or two."""
+    import random
+    import time
+
+    rng = random.Random(0)
+    journeys = [
+        ([rng.randint(1, 400) for _ in range(rng.randint(1, 5))], rng.random() < 0.05)
+        for _ in range(20_000)
+    ]
+    t0 = time.perf_counter()
+    result = removal_effects(journeys)
+    assert time.perf_counter() - t0 < 10
+    assert sum(result.weights.values()) == pytest.approx(1.0)

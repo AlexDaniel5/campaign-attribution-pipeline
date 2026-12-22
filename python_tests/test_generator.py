@@ -21,8 +21,11 @@ from campaign_attribution.extract import opportunity_state, render_extract
 from campaign_attribution.generator import generate_all, simulate_world
 from campaign_attribution.loader import (
     RAW_SCHEMA,
+    REJECTED_TABLE,
     SIMULATION_SCHEMA,
     TABLE_DDL,
+    RejectThresholdError,
+    SchemaDriftError,
     load_extract,
     load_warehouse,
 )
@@ -131,6 +134,68 @@ def test_failed_load_rolls_back(world):
     with pytest.raises(KeyError):
         load_extract(con, bad, world.config.as_of)
     assert _scalar(con, "select count(*) from raw.raw_leads") == len(good["raw_leads"])
+    con.close()
+
+
+def test_schema_drift_fails_the_load_with_a_rename_hint(world):
+    con = duckdb.connect(":memory:")
+    good = render_extract(world, world.config.as_of)
+    load_extract(con, good, world.config.as_of)
+    renamed = [
+        {("budget" if k == "budget_usd" else k): v for k, v in r.items()}
+        for r in good["raw_campaigns"]
+    ]
+    with pytest.raises(SchemaDriftError, match=r"budget_usd.*may be renames"):
+        load_extract(con, {**good, "raw_campaigns": renamed}, world.config.as_of)
+    # Nothing was written: the earlier state is intact.
+    assert _scalar(con, "select count(*) from raw.raw_campaigns") == len(good["raw_campaigns"])
+    con.close()
+
+
+def test_new_upstream_columns_are_ignored_and_reported(world):
+    con = duckdb.connect(":memory:")
+    data = render_extract(world, world.config.as_of)
+    data["raw_leads"] = [{**r, "utm_source": "x"} for r in data["raw_leads"]]
+    result = load_extract(con, data, world.config.as_of)
+    assert result.ignored_columns == {"raw_leads": ["utm_source"]}
+    assert result.rows_loaded["raw_leads"] == len(data["raw_leads"])
+    con.close()
+
+
+def test_invalid_rows_are_quarantined_not_loaded(world):
+    con = duckdb.connect(":memory:")
+    data = render_extract(world, world.config.as_of)
+    leads = [dict(r) for r in data["raw_leads"]]
+    leads[0]["lead_id"] = None
+    leads[1]["created_date"] = "not a date"
+    result = load_extract(con, {**data, "raw_leads": leads}, world.config.as_of)
+    assert result.rows_rejected["raw_leads"] == 2
+    assert _scalar(con, "select count(*) from raw.raw_leads") == len(leads) - 2
+    reasons = con.execute(
+        f"select reason from raw.{REJECTED_TABLE} where table_name = 'raw_leads'"
+    ).fetchall()
+    assert len(reasons) == 2
+    con.close()
+
+
+def test_mostly_invalid_file_is_refused(world):
+    con = duckdb.connect(":memory:")
+    data = render_extract(world, world.config.as_of)
+    leads = [{**r, "created_date": "garbage"} for r in data["raw_leads"]]
+    with pytest.raises(RejectThresholdError, match="malformed"):
+        load_extract(con, {**data, "raw_leads": leads}, world.config.as_of)
+    assert _scalar(con, f"select count(*) from raw.{REJECTED_TABLE}") == 0
+    con.close()
+
+
+def test_stale_full_state_redelivery_keeps_the_newer_state(world):
+    con = duckdb.connect(":memory:")
+    old, new = world.config.as_of - timedelta(days=30), world.config.as_of
+    load_extract(con, render_extract(world, new), new)
+    leads_before = con.execute("select * from raw.raw_leads order by lead_id").fetchall()
+    result = load_extract(con, render_extract(world, old), old)
+    assert "raw_leads" in result.stale_tables_skipped
+    assert con.execute("select * from raw.raw_leads order by lead_id").fetchall() == leads_before
     con.close()
 
 
@@ -378,6 +443,38 @@ def test_config_validation():
         GeneratorConfig(n_campaigns=5)
     with pytest.raises(ValueError, match="tracking_loss_rate"):
         GeneratorConfig(tracking_loss_rate=1.5)
+    with pytest.raises(ValueError, match="touch_effect_mode"):
+        GeneratorConfig(touch_effect_mode="additive")
+    with pytest.raises(ValueError, match="sales_cycle_multiplier"):
+        GeneratorConfig(sales_cycle_multiplier=0)
+
+
+def test_new_knobs_default_to_the_unchanged_world():
+    base = GeneratorConfig(n_leads=1500, n_campaigns=12)
+    explicit = GeneratorConfig(
+        n_leads=1500, n_campaigns=12, touch_effect_mode="independent", sales_cycle_multiplier=1.0
+    )
+    assert generate_all(base) == generate_all(explicit)
+
+
+def test_cumulative_touch_effects_keep_ground_truth_monotone():
+    world = simulate_world(
+        GeneratorConfig(n_leads=3000, n_campaigns=16, touch_effect_mode="cumulative")
+    )
+    assert any(lead.opportunity for lead in world.leads)
+    for metric in ("opportunities", "pipeline_usd", "won_revenue_usd"):
+        assert all(r[f"true_incremental_{metric}"] >= 0 for r in world.ground_truth), metric
+
+
+def test_longer_sales_cycles_delay_closes():
+    def mean_cycle(mult):
+        world = simulate_world(
+            GeneratorConfig(n_leads=3000, n_campaigns=16, sales_cycle_multiplier=mult)
+        )
+        opps = [lead.opportunity for lead in world.leads if lead.opportunity]
+        return sum((o.planned_close_date - o.created_date).days for o in opps) / len(opps)
+
+    assert mean_cycle(2.0) > 1.5 * mean_cycle(1.0)
 
 
 # --- ground truth -------------------------------------------------------------

@@ -233,6 +233,18 @@ class GeneratorConfig:
     baseline_opportunity_rate: float = 0.12
     outbound_mql_rate: float = 0.25
     outbound_opportunity_rate: float = 0.35
+    # How touches combine (a structural assumption, varied by the
+    # sensitivity analysis to test whether conclusions are an artifact of it):
+    #   "independent": each touch on its own may advance the lead, with the
+    #       probability above; the touch that fires carries the causal effect,
+    #       so causal credit concentrates on late touches.
+    #   "cumulative": a stage's touches add up exposure (the same per-touch
+    #       terms) and the lead advances once 1 - exp(-exposure) passes a
+    #       per-lead threshold, so every earlier touch contributes.
+    touch_effect_mode: str = "independent"
+    # Scales opportunity sales-cycle lengths (SEGMENT_ECONOMICS): 2.0 means
+    # deals take twice as long to close, so less revenue is won by as_of.
+    sales_cycle_multiplier: float = 1.0
 
     # --- data-quality imperfections ---------------------------------------
     tracking_loss_rate: float = 0.08  # non-first touches never recorded in the CRM
@@ -249,6 +261,15 @@ class GeneratorConfig:
             )
         if self.n_leads < 1:
             raise ValueError(f"n_leads must be positive; got {self.n_leads}")
+        if self.touch_effect_mode not in ("independent", "cumulative"):
+            raise ValueError(
+                f"touch_effect_mode must be 'independent' or 'cumulative'; "
+                f"got {self.touch_effect_mode!r}"
+            )
+        if self.sales_cycle_multiplier <= 0:
+            raise ValueError(
+                f"sales_cycle_multiplier must be positive; got {self.sales_cycle_multiplier}"
+            )
         if abs(sum(self.journey_mix) - 1.0) > 1e-9:
             raise ValueError(f"journey_mix must sum to 1; got {self.journey_mix}")
         for name in (

@@ -52,8 +52,9 @@ vars:
   # (e.g. ['Email']). Empty in normal runs.
   excluded_channels: []
 
-  # Incremental int_campaign_touches: reprocess extracts delivered within
-  # this many days of the newest extract already processed.
+  # Incremental int_campaign_touches: reprocess feed rows LOADED within this
+  # many days of the newest load already processed (a load-time watermark,
+  # so backfilled files with old business dates are still picked up).
   touch_lookback_days: 3
 
   # Analytical outputs.

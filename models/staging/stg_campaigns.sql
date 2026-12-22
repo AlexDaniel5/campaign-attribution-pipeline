@@ -30,8 +30,8 @@ select
     n.budget_usd,
     n.is_active,
     cast(n.last_modified_date as date) as last_modified_date,
-    -- timestamp twin for the timestamp-strategy snapshot (snp_campaigns)
-    cast(n.last_modified_date as timestamp) as last_modified_at,
-    n._extract_date
+    n._extract_date,
+    -- when the warehouse observed this state: the snapshot's updated_at
+    cast(n._extract_date as timestamp) as observed_at
 from normalized as n
 left join {{ ref('channel_mapping') }} as m on n.channel_key = m.channel_key

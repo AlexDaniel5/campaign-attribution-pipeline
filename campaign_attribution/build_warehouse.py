@@ -51,6 +51,18 @@ def add_generator_args(parser: argparse.ArgumentParser) -> None:
             help=f"Data-quality knob (default {getattr(defaults, knob)}).",
         )
     parser.add_argument(
+        "--touch-effect-mode",
+        choices=["independent", "cumulative"],
+        default=defaults.touch_effect_mode,
+        help="How touches combine to move a lead through the funnel (see profiles.py).",
+    )
+    parser.add_argument(
+        "--sales-cycle-multiplier",
+        type=float,
+        default=defaults.sales_cycle_multiplier,
+        help="Scale opportunity sales-cycle lengths.",
+    )
+    parser.add_argument(
         "--clean",
         action="store_true",
         help="Disable every data-quality imperfection (overrides the knobs above).",
@@ -60,7 +72,12 @@ def add_generator_args(parser: argparse.ArgumentParser) -> None:
 def config_from_args(args: argparse.Namespace) -> GeneratorConfig:
     quality = {k: 0.0 if args.clean else getattr(args, k) for k in QUALITY_KNOBS}
     return GeneratorConfig(
-        seed=args.seed, n_leads=args.leads, n_campaigns=args.campaigns, **quality
+        seed=args.seed,
+        n_leads=args.leads,
+        n_campaigns=args.campaigns,
+        touch_effect_mode=getattr(args, "touch_effect_mode", "independent"),
+        sales_cycle_multiplier=getattr(args, "sales_cycle_multiplier", 1.0),
+        **quality,
     )
 
 

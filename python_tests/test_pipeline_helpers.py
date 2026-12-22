@@ -15,9 +15,12 @@ from campaign_attribution.pipeline import (
     Check,
     RunSummary,
     _checks,
-    _resume_point,
+    checkpoint,
+    ensure_monitoring,
     extract_schedule,
+    pending_checkpoint,
     render_summary,
+    restore,
 )
 
 BASE_METRICS = {
@@ -66,42 +69,63 @@ def test_duplicate_touches_fail_the_deduplication_check():
 def _monitored_warehouse():
     con = duckdb.connect(":memory:")
     create_schema(con)
-    con.execute(f"create schema {MONITORING_SCHEMA}")
-    for table, ddl in _MONITORING_DDL.items():
-        con.execute(f"create table {MONITORING_SCHEMA}.{table} ({ddl})")
-    for d in ("2026-08-25", "2026-09-24"):
+    ensure_monitoring(con)
+    for d, load_id in (("2026-08-25", "run-a"), ("2026-09-24", "run-b")):
         con.execute(
-            "insert into raw.raw_campaign_members (campaign_member_id, _extract_date) "
-            "values (?, ?)",
-            [len(d), d],
+            "insert into raw.raw_campaign_members (campaign_member_id, _extract_date, _load_id) "
+            "values (?, ?, ?)",
+            [len(d), d, load_id],
         )
+    con.execute("insert into raw.raw_leads (lead_id, _extract_date) values (1, '2026-09-24')")
     return con
 
 
-def _record_run(con, extract_date, status):
-    con.execute(
-        f"insert into {MONITORING_SCHEMA}.pipeline_runs (run_id, extract_date, status) "
-        "values ('r', ?, ?)",
-        [extract_date, status],
-    )
+def test_monitoring_ddl_matches_created_tables():
+    con = duckdb.connect(":memory:")
+    ensure_monitoring(con)
+    for table, ddl in _MONITORING_DDL.items():
+        cols = [c[0] for c in con.execute(f"describe {MONITORING_SCHEMA}.{table}").fetchall()]
+        assert cols == [part.split()[0] for part in ddl.split(", ")]
 
 
 def test_failed_extract_is_rolled_back_so_it_can_be_retried():
     con = _monitored_warehouse()
-    _record_run(con, "2026-08-25", "success")
-    _record_run(con, "2026-09-24", "failed")
-    assert _resume_point(con) == date(2026, 8, 25)
-    dates = con.execute("select distinct _extract_date from raw.raw_campaign_members").fetchall()
-    assert dates == [(date(2026, 8, 25),)]
+    checkpoint(con, "run-c")
+    # The failing run loads a new feed slice and replaces a full-state table...
+    con.execute(
+        "insert into raw.raw_campaign_members (campaign_member_id, _extract_date, _load_id) "
+        "values (99, '2026-10-24', 'run-c')"
+    )
+    con.execute("delete from raw.raw_leads")
+    con.execute("insert into raw.raw_leads (lead_id, _extract_date) values (2, '2026-10-24')")
+    assert pending_checkpoint(con) == "run-c"
+    restore(con, "run-c")
+    # ...and is undone exactly: only the earlier, committed deliveries remain.
+    dates = con.execute(
+        "select distinct _extract_date from raw.raw_campaign_members order by 1"
+    ).fetchall()
+    assert dates == [(date(2026, 8, 25),), (date(2026, 9, 24),)]
+    assert con.execute("select lead_id from raw.raw_leads").fetchall() == [(1,)]
+    assert pending_checkpoint(con) is None
 
 
 def test_committed_or_unmonitored_extracts_are_kept():
     con = _monitored_warehouse()
-    assert _resume_point(con) == date(2026, 9, 24)  # loaded outside the pipeline
-    _record_run(con, "2026-09-24", "failed")
-    _record_run(con, "2026-09-24", "warning")  # a later retry succeeded
-    assert _resume_point(con) == date(2026, 9, 24)
+    assert pending_checkpoint(con) is None  # nothing to recover
+    checkpoint(con, "run-d")
+    restore(con, "run-d")  # a run that loaded nothing removes nothing
     assert con.execute("select count(*) from raw.raw_campaign_members").fetchall()[0][0] == 2
+    # A relation created by the failed run (it did not exist before) is dropped.
+    checkpoint(con, "run-e")
+    con.execute("create schema if not exists snapshots")
+    con.execute("create table snapshots.snp_campaigns as select 1 as campaign_id")
+    restore(con, "run-e")
+    assert (
+        con.execute(
+            "select count(*) from information_schema.tables where table_name = 'snp_campaigns'"
+        ).fetchall()[0][0]
+        == 0
+    )
 
 
 def test_run_summary_lists_failures_checks_and_drift():

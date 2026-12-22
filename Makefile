@@ -8,20 +8,42 @@ export DUCKDB_PATH ?= $(CURDIR)/warehouse.duckdb
 SEED ?= 42
 LEADS ?= 20000
 CAMPAIGNS ?= 30
-EXTRACTS ?= 4
+EXTRACTS ?= 14
+INTERVAL ?= 1
+SIZES ?= 1000 10000
+SEEDS ?= 10
+JOBS ?= 4
+PORT ?= 8501
+VENV ?= .venv
 GEN_ARGS := --seed $(SEED) --leads $(LEADS) --campaigns $(CAMPAIGNS)
 
 DBT_DEPS_STAMP := dbt_packages/.installed
 
-.PHONY: install install-dev deps warehouse build dbt-test unit-test freshness pytest \
-        integration-test pipeline bootstrap robustness analysis report \
+.PHONY: setup demo install install-dev install-dashboard deps warehouse build dbt-test \
+        unit-test freshness pytest integration-test pipeline scenarios ops-report \
+        bootstrap robustness stability sensitivity analysis report dashboard benchmark \
         lint lint-python lint-sql format docs all clean
+
+# One-time setup: a virtualenv with every pinned dependency (incl. the
+# dashboard). Then `source .venv/bin/activate`.
+setup:
+	python3 -m venv $(VENV)
+	$(VENV)/bin/python -m pip install -q --upgrade pip
+	$(VENV)/bin/python -m pip install -q -r requirements-dev.txt -r requirements-dashboard.txt
+	@echo "Done. Activate with: source $(VENV)/bin/activate, then: make demo"
+
+# From nothing to the dashboard: warehouse, dbt build + tests, analyses, report.
+demo: analysis report
+	@echo "Open the dashboard with: make dashboard"
 
 install:
 	python -m pip install -r requirements.txt
 
 install-dev:
 	python -m pip install -r requirements-dev.txt
+
+install-dashboard:
+	python -m pip install -r requirements-dashboard.txt
 
 # Install dbt packages (dbt_utils); re-run only when packages change.
 deps: $(DBT_DEPS_STAMP)
@@ -59,11 +81,25 @@ pytest:
 integration-test: deps
 	python -m pytest -m integration
 
-# Recurring-job simulation: EXTRACTS monthly extracts, each loaded and built,
-# with monitoring tables and a Markdown run summary per run (target/pipeline_runs).
+# Recurring-job simulation: EXTRACTS daily extracts (every INTERVAL days), each
+# loaded and built, with monitoring tables and a Markdown run summary per run
+# (target/pipeline_runs), then the cross-run operations report.
 pipeline: deps
 	python -m campaign_attribution.pipeline --db "$(DUCKDB_PATH)" --fresh \
-		--extracts $(EXTRACTS) $(GEN_ARGS)
+		--extracts $(EXTRACTS) --interval-days $(INTERVAL) $(GEN_ARGS)
+	python -m campaign_attribution.ops_report --db "$(DUCKDB_PATH)"
+
+# Production failure drills (~4 min) on their own warehouse: duplicate, stale,
+# corrected, late and malformed deliveries, schema drift, failed dbt builds,
+# a crash, then incremental vs full-refresh reconciliation.
+scenarios: deps
+	python -m campaign_attribution.scenarios --db scenarios.duckdb $(GEN_ARGS)
+	python -m campaign_attribution.ops_report --db scenarios.duckdb \
+		--out target/pipeline_runs/scenarios_ops_report.md
+
+# Operations report over the monitoring history of DUCKDB_PATH.
+ops-report:
+	python -m campaign_attribution.ops_report --db "$(DUCKDB_PATH)"
 
 # Bootstrap intervals for campaign shares (needs a built warehouse).
 bootstrap:
@@ -73,11 +109,30 @@ bootstrap:
 robustness: deps
 	python -m campaign_attribution.analysis robustness --db "$(DUCKDB_PATH)" $(GEN_ARGS)
 
-analysis: dbt-test bootstrap robustness
+# Ranking stability and bias consistency across SEEDS simulated worlds (~30 s).
+stability: deps
+	python -m campaign_attribution.analysis stability --db "$(DUCKDB_PATH)" \
+		--seeds $(SEEDS) --jobs $(JOBS) $(GEN_ARGS)
+
+# Accuracy under other conversion, tracking and sales-cycle assumptions (~1-2 min).
+sensitivity: deps
+	python -m campaign_attribution.analysis sensitivity --db "$(DUCKDB_PATH)" \
+		--seeds 3 --jobs $(JOBS) $(GEN_ARGS)
+
+analysis: dbt-test bootstrap robustness stability sensitivity
 
 # Static HTML report at target/report/attribution_report.html.
 report: analysis
 	python -m campaign_attribution.report --db "$(DUCKDB_PATH)"
+
+# Interactive dashboard on DUCKDB_PATH (needs requirements-dashboard.txt and a
+# built warehouse: `make demo` first).
+dashboard:
+	streamlit run dashboard/app.py --server.port $(PORT) -- --db "$(DUCKDB_PATH)"
+
+# Volume benchmarks (results in target/benchmarks; SIZES="1000 10000 100000").
+benchmark: deps
+	python -m campaign_attribution.benchmark --sizes $(SIZES)
 
 lint: lint-python lint-sql
 
@@ -101,5 +156,5 @@ docs: dbt-test
 all: dbt-test pytest integration-test
 
 clean:
-	rm -f "$(DUCKDB_PATH)" "$(DUCKDB_PATH).wal"
+	rm -f "$(DUCKDB_PATH)" "$(DUCKDB_PATH).wal" scenarios.duckdb scenarios.duckdb.wal
 	rm -rf target dbt_packages logs .pytest_cache .ruff_cache

@@ -38,9 +38,12 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
+from itertools import accumulate
 from typing import Any
+
+import numpy as np
 
 from campaign_attribution.profiles import (
     AS_OF_DATE,
@@ -120,7 +123,7 @@ class Campaign:
         return (self.start_date, end) if end >= self.start_date else None
 
 
-@dataclass
+@dataclass(slots=True)  # millions of instances at benchmark scale
 class Touch:
     campaign_id: int
     touch_date: date
@@ -128,7 +131,7 @@ class Touch:
     campaign_member_id: int | None = None
 
 
-@dataclass
+@dataclass(slots=True)  # millions of instances at benchmark scale
 class Opportunity:
     opportunity_id: int
     created_date: date
@@ -141,7 +144,7 @@ class Opportunity:
     slip_days: int
 
 
-@dataclass
+@dataclass(slots=True)  # millions of instances at benchmark scale
 class Lead:
     lead_id: int
     first_name: str
@@ -160,7 +163,7 @@ class Lead:
     contact_id: int | None = None
 
 
-@dataclass
+@dataclass(slots=True)  # millions of instances at benchmark scale
 class MemberVersion:
     """One delivery of a campaign_member row by the CRM sync."""
 
@@ -246,7 +249,7 @@ def _build_campaigns(cfg: GeneratorConfig) -> list[Campaign]:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class _Draws:
     """Per-lead random draws, fixed up front so counterfactual replays of
     the journey reuse exactly the same randomness (common random numbers)."""
@@ -294,21 +297,39 @@ def _draws(rng: random.Random, n_touches: int) -> _Draws:
     )
 
 
-def _journey(
-    cfg: GeneratorConfig,
-    campaigns: list[Campaign],
-    rng: random.Random,
-) -> list[Touch]:
+class _CampaignIndex:
+    """Per-world campaign data the journey sampler needs, computed once.
+
+    Sampling a journey used to rebuild every campaign's live window and
+    weight for every lead, then scan all campaigns for every nurture touch:
+    O(leads x campaigns) in pure Python, the generator's bottleneck at
+    scale (docs/benchmarks). The scan is now vectorised with numpy, and the
+    draws are bit-identical to the original ``random.choices`` calls:
+    ``np.cumsum`` accumulates left to right exactly like
+    ``itertools.accumulate``, and ``searchsorted(side="right")`` is the
+    ``bisect_right`` that ``random.choices`` uses.
+    """
+
+    def __init__(self, cfg: GeneratorConfig, campaigns: list[Campaign]) -> None:
+        self.live = [(c, w) for c in campaigns if (w := c.live_window(cfg.as_of)) is not None]
+        acq_weights = [
+            CHANNEL_PROFILES[c.channel].acquisition_weight
+            * c.volume
+            * math.sqrt((w[1] - w[0]).days + 1)
+            for c, w in self.live
+        ]
+        self.acq_cum = list(accumulate(acq_weights))
+        self.position = {c.campaign_id: i for i, (c, _) in enumerate(self.live)}
+        nurture = [CHANNEL_PROFILES[c.channel].nurture_weight for c, _ in self.live]
+        self.nurture_ok = np.array([n != 0 for n in nurture], dtype=bool)
+        self.weight = np.array([n * c.volume for n, (c, _) in zip(nurture, self.live, strict=True)])
+        self.start = np.array([w[0].toordinal() for _, w in self.live], dtype=np.int64)
+        self.end = np.array([w[1].toordinal() for _, w in self.live], dtype=np.int64)
+
+
+def _journey(cfg: GeneratorConfig, index: _CampaignIndex, rng: random.Random) -> list[Touch]:
     """Pick the acquisition touch and the follow-up nurture touches."""
-    live = [(c, c.live_window(cfg.as_of)) for c in campaigns]
-    live = [(c, w) for c, w in live if w is not None]
-    acq_weights = [
-        CHANNEL_PROFILES[c.channel].acquisition_weight
-        * c.volume
-        * math.sqrt((w[1] - w[0]).days + 1)
-        for c, w in live
-    ]
-    first, (w_start, w_end) = rng.choices(live, weights=acq_weights)[0]
+    first, (w_start, w_end) = rng.choices(index.live, cum_weights=index.acq_cum)[0]
     first_date = w_start + _days(rng.randint(0, (w_end - w_start).days))
     touches = [Touch(first.campaign_id, first_date)]
 
@@ -318,27 +339,30 @@ def _journey(
         "standard": rng.randint(1, 3),
         "long": rng.randint(3, 8),
     }[kind]
-    touched = {first.campaign_id}
+    allowed = index.nurture_ok.copy()
+    allowed[index.position[first.campaign_id]] = False
     prev = first_date
+    as_of = cfg.as_of.toordinal()
     for _ in range(n_extra):
-        horizon_end = min(prev + _days(cfg.nurture_horizon_days), cfg.as_of)
-        candidates, weights, windows = [], [], []
-        for c, (s, e) in live:
-            nurture = CHANNEL_PROFILES[c.channel].nurture_weight
-            if nurture == 0 or c.campaign_id in touched:
-                continue
-            lo, hi = max(s, prev + _days(1)), min(e, horizon_end)
-            if lo <= hi:
-                candidates.append(c)
-                weights.append(nurture * c.volume)
-                windows.append((lo, hi))
-        if not candidates:
+        # Campaigns live between the day after the previous touch and the
+        # nurture horizon, not yet touched, in a nurturing channel.
+        horizon_end = min(prev.toordinal() + cfg.nurture_horizon_days, as_of)
+        lo = np.maximum(index.start, prev.toordinal() + 1)
+        hi = np.minimum(index.end, horizon_end)
+        candidates = np.flatnonzero(allowed & (lo <= hi))
+        if candidates.size == 0:
             break
-        idx = rng.choices(range(len(candidates)), weights=weights)[0]
-        lo, hi = windows[idx]
-        prev = lo + _days(rng.randint(0, (hi - lo).days))
-        touched.add(candidates[idx].campaign_id)
-        touches.append(Touch(candidates[idx].campaign_id, prev))
+        cum = np.cumsum(index.weight[candidates])
+        # random.choices: bisect_right(cum, random() * total, 0, n - 1)
+        pick = min(
+            int(np.searchsorted(cum, rng.random() * (float(cum[-1]) + 0.0), side="right")),
+            candidates.size - 1,
+        )
+        i = int(candidates[pick])
+        lo_date, hi_date = date.fromordinal(int(lo[i])), date.fromordinal(int(hi[i]))
+        prev = lo_date + _days(rng.randint(0, (hi_date - lo_date).days))
+        allowed[i] = False
+        touches.append(Touch(index.live[i][0].campaign_id, prev))
     return touches
 
 
@@ -363,18 +387,31 @@ def _milestones(
     # when a campaign is removed in the counterfactual.
     journey_end = touches[-1].touch_date if touches else lead_created
     fit_factor = 0.5 + fit
+    cumulative = cfg.touch_effect_mode == "cumulative"
+    exposure = 0.0
     for i, touch in enumerate(touches):
         if touch.campaign_id == excluded_campaign:
             continue
         if stage >= 2:
             break
         mult = cfg.mql_multiplier if stage == 0 else cfg.opportunity_multiplier
-        if draws.touch_u[i][stage] < min(0.95, lifts[touch.campaign_id] * fit_factor * mult):
+        if cumulative:
+            # One threshold per lead and stage (the first touch's draws, so
+            # it is the same in every counterfactual): removing any touch
+            # lowers later exposure, so milestones only move later.
+            exposure += lifts[touch.campaign_id] * fit_factor * mult
+            fired = draws.touch_u[0][stage] < 1.0 - math.exp(-exposure)
+        else:
+            fired = draws.touch_u[i][stage] < min(
+                0.95, lifts[touch.campaign_id] * fit_factor * mult
+            )
+        if fired:
             if stage == 0:
                 mql_date = touch.touch_date + _days(draws.mql_lag)
             else:
                 opp_date = max(touch.touch_date, mql_date) + _days(draws.opp_lag)
             stage += 1
+            exposure = 0.0
 
     # Conversions without (further) marketing help: sales follow-up.
     base_mql = cfg.outbound_mql_rate if outbound else cfg.baseline_mql_rate
@@ -393,10 +430,17 @@ def _milestones(
     return mql_date, opp_date
 
 
-def _opportunity(opp_id: int, created: date, segment: str, fit: float, d: _Draws) -> Opportunity:
+def _opportunity(
+    opp_id: int,
+    created: date,
+    segment: str,
+    fit: float,
+    d: _Draws,
+    cycle_multiplier: float = 1.0,
+) -> Opportunity:
     median, (cycle_lo, cycle_hi), base_win = SEGMENT_ECONOMICS[segment]
     amount = max(1000.0, round(median * math.exp(0.55 * d.amount_z) / 500) * 500)
-    planned = cycle_lo + int(d.cycle_u * (cycle_hi - cycle_lo))
+    planned = round((cycle_lo + int(d.cycle_u * (cycle_hi - cycle_lo))) * cycle_multiplier)
     actual = int(planned * (0.85 + 0.75 * d.slip_u))  # most deals slip
     revised = revised_on = None
     if d.revision_u < 0.3:
@@ -421,7 +465,7 @@ def _opportunity_value(
     """(opportunities, pipeline, won revenue) a lead contributes by the snapshot."""
     if opp_date is None:
         return 0, 0.0, 0.0
-    opp = _opportunity(0, opp_date, segment, fit, d)
+    opp = _opportunity(0, opp_date, segment, fit, d, cfg.sales_cycle_multiplier)
     amount = (
         opp.revised_amount_usd
         if opp.amount_revised_date and opp.amount_revised_date <= cfg.as_of
@@ -440,6 +484,7 @@ def simulate_world(cfg: GeneratorConfig | None = None) -> World:
     """Run the full simulation for ``cfg`` and return the world."""
     cfg = cfg or GeneratorConfig()
     campaigns = _build_campaigns(cfg)
+    index = _CampaignIndex(cfg, campaigns)
     lifts = {c.campaign_id: c.lift for c in campaigns}
     truth = {
         c.campaign_id: {"opportunities": 0.0, "pipeline": 0.0, "won": 0.0, "touched_leads": 0}
@@ -460,7 +505,7 @@ def simulate_world(cfg: GeneratorConfig | None = None) -> World:
             lead_source: str | None = "Cold Outreach"
             enterprise_bias = 0.1
         else:
-            touches = _journey(cfg, campaigns, rng)
+            touches = _journey(cfg, index, rng)
             created = touches[0].touch_date
             first_channel = campaigns[touches[0].campaign_id - 1].channel
             lead_source = CHANNEL_PROFILES[first_channel].lead_source
@@ -503,7 +548,9 @@ def simulate_world(cfg: GeneratorConfig | None = None) -> World:
         if opp_date is not None:
             opp_id += 1
             contact_id += 1
-            lead.opportunity = _opportunity(opp_id, opp_date, segment, fit, draws)
+            lead.opportunity = _opportunity(
+                opp_id, opp_date, segment, fit, draws, cfg.sales_cycle_multiplier
+            )
             lead.contact_id = contact_id
 
         # Ground truth: replay without each touched campaign.
@@ -580,8 +627,9 @@ def _member_versions(
                 versions.append(latest)
             if rng.random() < cfg.duplicate_delivery_rate:
                 # Identical content delivered again by a later sync.
-                resend = MemberVersion(**{**latest.__dict__})
-                resend.available_date = latest.available_date + _days(rng.randint(1, 30))
+                resend = replace(
+                    latest, available_date=latest.available_date + _days(rng.randint(1, 30))
+                )
                 versions.append(resend)
     return versions
 

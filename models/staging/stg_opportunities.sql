@@ -13,6 +13,7 @@ select
     is_closed,
     is_won,
     cast(last_modified_date as date) as last_modified_date,
-    -- timestamp twin for the timestamp-strategy snapshot (snp_opportunities)
-    cast(last_modified_date as timestamp) as last_modified_at
+    _extract_date,
+    -- when the warehouse observed this state: the snapshot's updated_at
+    cast(_extract_date as timestamp) as observed_at
 from source

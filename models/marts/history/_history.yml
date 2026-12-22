@@ -18,3 +18,16 @@ models:
               arguments:
                 to: ref('stg_opportunities')
                 field: opportunity_id
+              config:
+                where: "not is_deleted"
+      - name: is_deleted
+        description: >
+          The opportunity no longer appears in the CRM extract (deleted or
+          merged): the snapshot closed its last version (hard_deletes:
+          invalidate) and no current version exists. Its history is kept.
+        data_tests:
+          - not_null
+      - name: is_silent_correction
+        description: >
+          Values changed while the CRM's last_modified_date did not (a data
+          fix or backfill that bypassed the normal edit path).

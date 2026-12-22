@@ -1,25 +1,35 @@
 snapshots:
   - name: snp_opportunities
     description: >
-      Type 2 history of opportunities: a new version whenever the CRM's
-      last_modified_date moves (stage changes, amount revisions, forecast
-      close-date pushes, closing). Built from the full-state extract (via the
-      light stg_opportunities view, which supplies a timestamp updated_at),
-      so history accrues across pipeline runs.
+      Type 2 history of opportunities as observed by the warehouse: a new
+      version whenever a tracked column changes between extracts (stage,
+      amount, forecast close date, closing, or the CRM's last_modified_date).
+      The check strategy compares values rather than trusting
+      last_modified_date, so a correction made without bumping
+      last_modified_date (a silent data fix or a backfill) is still
+      recorded. dbt_valid_from is the extract date the version was first
+      seen; the CRM's own change date is kept in last_modified_date.
     relation: ref('stg_opportunities')
     config:
       schema: snapshots
       unique_key: opportunity_id
-      strategy: timestamp
-      updated_at: last_modified_at
+      strategy: check
+      check_cols: [stage, amount_usd, close_date, is_closed, is_won, last_modified_date]
+      updated_at: observed_at
       hard_deletes: invalidate
 
   - name: snp_campaigns
-    description: Type 2 history of campaigns (budget revisions, activation).
+    description: >
+      Type 2 history of campaigns as observed by the warehouse (budget
+      revisions, activation, renamed or relabelled channels, including
+      corrections that do not bump last_modified_date).
     relation: ref('stg_campaigns')
     config:
       schema: snapshots
       unique_key: campaign_id
-      strategy: timestamp
-      updated_at: last_modified_at
+      strategy: check
+      check_cols:
+        [campaign_name, channel_label, campaign_type, start_date, end_date, budget_usd,
+         is_active, last_modified_date]
+      updated_at: observed_at
       hard_deletes: invalidate
